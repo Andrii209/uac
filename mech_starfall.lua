@@ -536,6 +536,43 @@ local function updateTorso(b, aim, requested, realVelocity, now)
     end
 end
 
+-- Transport the previous frame with the bone axis. Vector:getAngle() alone has
+-- an arbitrary yaw near vertical, which can spin attached parts around the axis.
+local function armBoneAngle(arm, name, axis, bone, torso, restore, dt)
+    axis = norm(axis)
+    local frame = arm[name]
+    if not frame then
+        local current = torso:worldToLocalAngles(bone:getAngles())
+        frame = {forward = current:getForward(), up = current:getUp()}
+        arm[name] = frame
+    end
+    local forward, up = frame.forward, frame.up
+    local cosine = clamp(forward:dot(axis), -1, 1)
+    if cosine > -0.9999 then
+        local turn = forward:cross(axis)
+        local first = turn:cross(up)
+        up = up + first + turn:cross(first)*(1/(1 + cosine))
+    end
+    up = norm(up - axis*up:dot(axis))
+    if up:isZero() then
+        local fallback = math.abs(axis.z) < 0.9 and Vector(0, 0, 1) or Vector(1, 0, 0)
+        up = norm(fallback - axis*fallback:dot(axis))
+    end
+    local restored = true
+    if restore then
+        local restUp = axis:cross(Vector(0, 1, 0))
+        if restUp:getLength() > 0.15 then
+            restUp = norm(restUp)
+            local twist = math.atan2(axis:dot(up:cross(restUp)), up:dot(restUp))
+            local step = clamp(twist, -math.rad(180)*dt, math.rad(180)*dt)
+            up = norm(up*math.cos(step) + axis:cross(up)*math.sin(step))
+            restored = math.abs(twist - step) < 0.005
+        end
+    end
+    frame.forward, frame.up = axis, up
+    return axis:getAngleEx(up), restored
+end
+
 -- Smooth the arm axis toward the aim and require alignment before firing.
 local function updateArms(b, requested, aim, blocked, now)
     if blocked then requested = false end
@@ -601,17 +638,20 @@ local function updateArms(b, requested, aim, blocked, now)
             local hand = shoulder + direction*distance
             local shoulderWorld, handWorld = torso:localToWorld(shoulder), torso:localToWorld(hand)
             arm.worldDirection = requested and norm(handWorld - shoulderWorld) or nil
+            local restore = not requested and rig.armBlend < 0.5
             arm.shoulder:setPos(shoulderWorld)
-            arm.shoulder:setAngles(torso:localToWorldAngles((elbow - shoulder):getAngle()))
+            local shoulderAngle, shoulderRestored = armBoneAngle(arm, "shoulderFrame", elbow - shoulder, arm.shoulder, torso, restore, poseDt)
+            arm.shoulder:setAngles(torso:localToWorldAngles(shoulderAngle))
             arm.elbow:setPos(torso:localToWorld(elbow))
-            arm.elbow:setAngles(torso:localToWorldAngles((hand - elbow):getAngle()))
+            local elbowAngle, elbowRestored = armBoneAngle(arm, "elbowFrame", hand - elbow, arm.elbow, torso, restore, poseDt)
+            arm.elbow:setAngles(torso:localToWorldAngles(elbowAngle))
             h:setPos(handWorld)
             local gunDelta = localAim - hand
             local gunTarget = gunDelta:getLength() > 1 and gunDelta:getAngle() or rest
             local gunWanted = math.lerpAngle(rig.armBlend, rest, gunTarget)
             arm.gunAngle = smoothAngle(arm.gunAngle, gunWanted)
             h:setAngles(torso:localToWorldAngles(arm.gunAngle))
-            return direction:dot(wanted:getForward()) > 0.9999
+            return shoulderRestored and elbowRestored and direction:dot(wanted:getForward()) > 0.9999
                 and arm.gunAngle:getForward():dot(gunWanted:getForward()) > 0.9999
         end
         local torsoWorld = torso:getAngles()

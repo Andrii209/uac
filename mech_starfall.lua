@@ -11,8 +11,8 @@ Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
 Without camera permission, aim falls back to the server player eye view.
 Sight ignores entities, not world. Weapons can still hit props; safety is approximate.
-Optional ENTITY parts attach to Bone* outputs; HideBones=1 hides markers.
-Arms lift without rotating relative to the torso; guns rotate independently to aim.
+Optional ENTITY parts attach to Bone* outputs; gun and arm parts face +X. HideBones=1 hides markers.
+Shoulders stay attached to the torso; arm bones pitch only, while guns track the target.
 Original parents are restored on shutdown, but bone/attachment bindings are not.
 The frozen Base moves kinematically; local avoidance can fail.
 Requires 38 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
@@ -27,9 +27,9 @@ local C = {
     thigh = 60, shin = 50, footGroundOffset = 10,
     hipForward = 0, hipHeight = 8, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
-    armLength = 52, armRestPitch = 25, armLiftHeight = 32, armMinAimDistance = 105,
+    armLength = 52, armReach = 100, armRestPitch = 25,
     torsoOffset = Vector(0, 0, 30),
-    torsoPitchUp = 25, torsoPitchDown = 30, torsoYawLimit = 75, torsoTurnSpeed = 220,
+    torsoPitchUp = 12, torsoPitchDown = 15, torsoYawLimit = 25, torsoTurnSpeed = 220,
     sideDistance = 300, sideBack = 65,
     positionStop = 28, positionResume = 48, keepAway = 185,
     sideSwitchMin = 11, sideSwitchMax = 16, sideSwitchRetry = 3,
@@ -272,9 +272,8 @@ local function setup(p)
     local function arm(side, upperPart, forearmPart)
         local shoulder = joint(torso, torso:localToWorld(Vector(0, side*55, 20)), torso:getAngles())
         local elbow = joint(torso, torso:localToWorld(Vector(0, side*55, -32)), torso:getAngles())
-        local upper = partJoint(upperPart, shoulder, shoulder:localToWorld(Vector(0, 0, -C.armLength*0.5)), shoulder:getAngles())
-        local forearmOffset = Angle(C.armRestPitch, 0, 0):getForward()*(C.armLength*0.5)
-        local forearm = partJoint(forearmPart, elbow, elbow:localToWorld(forearmOffset), elbow:getAngles())
+        local upper = partJoint(upperPart, shoulder, shoulder:localToWorld(Vector(C.armLength*0.5, 0, 0)), shoulder:getAngles())
+        local forearm = partJoint(forearmPart, elbow, elbow:localToWorld(Vector(C.armLength*0.5, 0, 0)), elbow:getAngles())
         marker(shoulder)
         marker(elbow)
         marker(upper)
@@ -538,8 +537,8 @@ local function updateTorso(b, aim, requested, realVelocity, now)
     end
 end
 
--- Arm bones only translate along the torso's vertical axis; their orientation
--- remains fixed relative to the torso. Weapon bones aim independently.
+-- Keep the shoulder fixed on the torso and solve each arm in its local X/Z
+-- plane. Explicit pitch-only angles avoid yaw/roll flips at vertical poses.
 local function updateArms(b, requested, aim, blocked, now)
     if blocked then requested = false end
     local switched = requested ~= rig.armRequested
@@ -549,32 +548,71 @@ local function updateArms(b, requested, aim, blocked, now)
         rig.armBlend = math.approach(rig.armBlend, requested and 1 or 0, poseDt / C.armRaiseTime)
         local torso = rig.torso
         local localAim = torso:worldToLocal(aim)
-        local rest = Angle(C.armRestPitch, 0, 0)
-        local height = C.armLiftHeight*rig.armBlend
-        local function aimGun(h, arm, sign)
-            local shoulder = Vector(0, sign*55, 20 + height)
-            local elbow = shoulder + Vector(0, 0, -C.armLength)
-            local hand = elbow + rest:getForward()*C.armLength
-            arm.shoulder:setPos(torso:localToWorld(shoulder))
-            arm.elbow:setPos(torso:localToWorld(elbow))
-            h:setPos(torso:localToWorld(hand))
-            local delta = localAim - hand
-            local target = delta:getLength() > 1 and delta:getAngle() or rest
-            local wanted = math.lerpAngle(rig.armBlend, rest, target)
-            if not arm.gunAngle or (switched and requested) then
-                arm.gunAngle = torso:worldToLocalAngles(h:getAngles())
-            end
-            local alpha, step = clamp(poseDt*8, 0, 1), 240*poseDt
-            local filtered = math.lerpAngle(alpha, arm.gunAngle, wanted)
-            arm.gunAngle = Angle(math.approachAngle(arm.gunAngle.p, filtered.p, step),
-                math.approachAngle(arm.gunAngle.y, filtered.y, step),
-                math.approachAngle(arm.gunAngle.r, filtered.r, step))
-            h:setAngles(torso:localToWorldAngles(arm.gunAngle))
-            return arm.gunAngle:getForward():dot(wanted:getForward()) > 0.9999
+        local alpha, step = clamp(poseDt*8, 0, 1), 240*poseDt
+        local function planarPitch(v)
+            return deg(math.atan2(-v.z, v.x))
         end
-        if requested or rig.armBlend > 0 or not rig.armRestReady then
+        local function smoothAngle(current, target)
+            if not current then return target end
+            local filtered = math.lerpAngle(alpha, current, target)
+            return Angle(math.approachAngle(current.p, filtered.p, step),
+                math.approachAngle(current.y, filtered.y, step),
+                math.approachAngle(current.r, filtered.r, step))
+        end
+        local function aimGun(h, arm, sign)
+            local shoulder = Vector(0, sign*55, 20)
+            local rest = Angle(C.armRestPitch, 0, 0)
+            local restSpan = (Vector(0, 0, -1) + rest:getForward())*C.armLength
+            local target = localAim - shoulder
+            local targetPitch = clamp(deg(math.atan2(-target.z, math.max(0.001, target.x))), -89, 89)
+            local restPitch = planarPitch(restSpan)
+            local wantedPitch = restPitch + math.angleDifference(targetPitch, restPitch)*rig.armBlend
+            if switched and requested then
+                local current = torso:worldToLocal(h:getPos()) - torso:worldToLocal(arm.shoulder:getPos())
+                if current:getLength() > 1 then arm.posePitch = planarPitch(current) end
+                arm.gunAngle = torso:worldToLocalAngles(h:getAngles())
+            elseif requested and arm.worldDirection then
+                local current = torso:worldToLocal(torso:getPos() + arm.worldDirection)
+                if current:getLength() > 0.5 then arm.posePitch = planarPitch(current) end
+            end
+            arm.posePitch = arm.posePitch or wantedPitch
+            local pitchDelta = math.angleDifference(wantedPitch, arm.posePitch)
+            arm.posePitch = math.approachAngle(arm.posePitch, arm.posePitch + pitchDelta*alpha, step)
+            local direction = Angle(arm.posePitch, 0, 0):getForward()
+            local distance = clamp(restSpan:getLength()*(1-rig.armBlend) + C.armReach*rig.armBlend,
+                1, 2*C.armLength - 0.1)
+            local bend = Vector(direction.z, 0, -direction.x)
+            local elbow = shoulder + direction*(distance*0.5)
+                + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
+            local hand = shoulder + direction*distance
+            local shoulderWorld, handWorld = torso:localToWorld(shoulder), torso:localToWorld(hand)
+            arm.worldDirection = requested and norm(handWorld - shoulderWorld) or nil
+            arm.shoulder:setPos(shoulderWorld)
+            arm.shoulder:setAngles(torso:localToWorldAngles(Angle(planarPitch(elbow - shoulder), 0, 0)))
+            arm.elbow:setPos(torso:localToWorld(elbow))
+            arm.elbow:setAngles(torso:localToWorldAngles(Angle(planarPitch(hand - elbow), 0, 0)))
+            h:setPos(handWorld)
+            local gunDelta = localAim - hand
+            local gunTarget = gunDelta:getLength() > 1 and gunDelta:getAngle() or rest
+            local gunWanted = math.lerpAngle(rig.armBlend, rest, gunTarget)
+            arm.gunAngle = smoothAngle(arm.gunAngle, gunWanted)
+            h:setAngles(torso:localToWorldAngles(arm.gunAngle))
+            return math.abs(math.angleDifference(wantedPitch, arm.posePitch)) < 0.8
+                and arm.gunAngle:getForward():dot(gunWanted:getForward()) > 0.9999
+        end
+        local torsoWorld = torso:getAngles()
+        local lastTorso = rig.armPoseTorso
+        local unchanged = requested and not switched and rig.armBlend >= 0.999 and rig.armSettled
+            and rig.armPoseAim and lastTorso
+            and math.abs(math.angleDifference(torsoWorld.p, lastTorso.p)) < 0.1
+            and math.abs(math.angleDifference(torsoWorld.y, lastTorso.y)) < 0.1
+            and math.abs(math.angleDifference(torsoWorld.r, lastTorso.r)) < 0.1
+            and (localAim - rig.armPoseAim):getLength() < 0.25
+        if not unchanged and (requested or rig.armBlend > 0 or not rig.armRestReady) then
             local leftSettled = aimGun(rig.gunLeft, rig.armLeft, 1)
             local rightSettled = aimGun(rig.gunRight, rig.armRight, -1)
+            rig.armSettled, rig.armPoseAim, rig.armPoseTorso =
+                requested and leftSettled and rightSettled, localAim, torsoWorld
             rig.armRestReady = not requested and rig.armBlend <= 0 and leftSettled and rightSettled
         end
         rig.nextArmPose = now + ((requested or rig.armBlend > 0 or not rig.armRestReady)
@@ -586,10 +624,16 @@ local function updateArms(b, requested, aim, blocked, now)
     local ready = requested and rig.armBlend >= 0.999 and aligned
     local function gunReady(h, arm)
         if not ready then return false end
-        local shoulderAim = aim - arm.shoulder:getPos()
-        if shoulderAim:getLength() <= C.armMinAimDistance then return false end
+        local torso = rig.torso
+        local shoulder, hand = torso:worldToLocal(arm.shoulder:getPos()), torso:worldToLocal(h:getPos())
+        local target = torso:worldToLocal(aim) - shoulder
+        if target:getLength() <= C.armReach + 5 then return false end
+        local armPlane = norm(Vector(hand.x - shoulder.x, 0, hand.z - shoulder.z))
+        local aimPlane = norm(Vector(target.x, 0, target.z))
         local gunDirection = norm(aim - h:getPos())
-        return not gunDirection:isZero() and h:getAngles():getForward():dot(gunDirection) > 0.985
+        return not armPlane:isZero() and not aimPlane:isZero() and not gunDirection:isZero()
+            and armPlane:dot(aimPlane) > 0.985
+            and h:getAngles():getForward():dot(gunDirection) > 0.985
     end
     local leftReady = gunReady(rig.gunLeft, rig.armLeft)
     local rightReady = gunReady(rig.gunRight, rig.armRight)

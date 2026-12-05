@@ -12,13 +12,15 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
    проп физганом. Enable оставьте неподключённым для автозапуска; при подключении
    Enable=1 включает, Enable=0 выключает. Disable=1 всегда выключает меха.
 2. Чип временно замораживает Base и плавно перемещает его физический объект:
-   на плоской земле корпус скользит, ноги делают попеременные шаги. Это не
-   свободная физическая симуляция: не приваривайте Base к карте или отдельным
+   корпус скользит, ноги держат скользящую стойку без шагов. Это не свободная
+   физическая симуляция: не приваривайте Base к карте или отдельным
    физически закреплённым пропам. Декор лучше присоединять через parenting.
    При штатном выключении исходное состояние заморозки Base восстанавливается.
 3. Когда владелец далеко, мех ищет свободное место на земле рядом и телепортируется
    туда. Если свободного места нет, он ждёт и повторяет поиск; в игрока не телепортируется.
-   Локальный обход препятствий ограничен, navmesh нет. Настройки находятся ниже.
+   Мех занимает место сбоку от направления владельца, иногда меняет позицию,
+   а если владелец слишком близко - старается отъехать. Локальный обход
+   препятствий ограничен, navmesh нет. Настройки находятся ниже.
 4. При удержании F ОБЕ руки поднимаются и наводятся на взгляд владельца; только
    после подъёма на Wire-выходы FireLeft и FireRight подаётся 1. Fire = их ИЛИ.
    Подключите эти NORMAL-выходы к входам стрельбы вашего оружия вручную. Можно
@@ -26,8 +28,9 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
    Для F разрешите владельцу клиентское permission input. Фонарик тоже может включаться.
 5. Pelvis, LHip, LThigh, LFoot, RHip, RThigh, RFoot и GunLeft/GunRight -
    НЕОБЯЗАТЕЛЬНЫЕ ENTITY-входы для ваших пропов, как в E2. Настраивайте их при
-   выключенном мехе. Если части нет, чип покажет простую голограмму. Оси и размеры
-   реальных моделей могут потребовать настройки offset и размеров ниже. Все детали
+   выключенном мехе. Мелкие кубики - только маркеры костей, между ними нет
+   деталей. HideBones=1 скрывает маркеры, но оставляет кости и анимации.
+   Оси и размеры моделей могут потребовать настройки offset и размеров ниже. Все детали
    должны быть разными, принадлежащими вам и без мешающих физических связей.
    BonePelvis, BoneLHip, BoneLKnee, BoneLFoot, BoneRHip, BoneRKnee, BoneRFoot,
    BoneGunLeft/BoneGunRight - ENTITY-выходы шарниров. Все ноги визуальные.
@@ -51,11 +54,15 @@ local C = {
     kneeOffset = 0, footOffset = 0,
     armOffset = Vector(-5, 0, -20),
     armRight = Vector(-5, -80, 60), armLeft = Vector(-5, 80, 60),
-    followStop = 260, followResume = 360, maxSpeed = 155, acceleration = 300,
+    sideDistance = 300, sideBack = 65, sideWander = 60,
+    positionStop = 35, positionResume = 75, keepAway = 185,
+    repositionInterval = 7, headingSpeed = 120, farFaceDistance = 650,
+    maxSpeed = 155, acceleration = 300,
     turnSpeed = 220, forwardYawOffset = 0, -- поворот модели, если +X не её перед
-    avoidProbe = 90, avoidLock = 0.7,
+    avoidProbe = 90, avoidLock = 0.7, sideSwitchBlocked = 3,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
-    stepHeight = 25, stepDistance = 18, stepTime = 0.38, stepLead = 18,
+    glideTrail = 20, glideCrouch = 5, glidePitch = 9, glideRoll = 9, glideSmooth = 6,
+    boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
     armRaiseTime = 0.25, aimRange = 16000, muzzleOwnerSafety = true,
 }
@@ -73,8 +80,8 @@ if CLIENT then
 end
 
 wire.adjustInputs(
-    {"Enable", "Disable", "FireCommand", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight"},
-    {"NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
+    {"Enable", "Disable", "FireCommand", "HideBones", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight"},
+    {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
 )
 wire.adjustOutputs(
     {"Active", "Grounded", "Moving", "Fire", "FireLeft", "FireRight", "Aimed", "Teleported", "AimPos", "TargetPos", "Status",
@@ -204,43 +211,46 @@ local function collectInputs()
     return p
 end
 
--- The zero-scale holograms are the E2-style joints. They stay networked so
--- parented children can follow them; preview geometry is a separate hologram.
-local function preview(parent, localPos, size)
-    local h = makeHolo(parent:localToWorld(localPos), parent:getAngles(), parent)
-    h:setSize(size)
-    return h
+-- Keep the internal E2-style joint hierarchy, but display only small separate
+-- point markers. There are deliberately no preview limbs or connecting bars.
+local function marker(parent)
+    local h = makeHolo(parent:getPos(), parent:getAngles(), parent)
+    h:setSize(Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize))
+    rig.markers[#rig.markers + 1] = h
 end
-local function requiredHolos(p)
-    local n = 11 -- pelvis, 4 joints per leg, 2 gun mounts
-    for _, name in ipairs({"Pelvis", "LHip", "LThigh", "LFoot", "RHip", "RThigh", "RFoot"}) do
-        if not p[name] then n = n + 1 end
+local function showMarkers()
+    local hidden = wire.ports.HideBones ~= 0
+    if rig.markersHidden == hidden then return end
+    rig.markersHidden = hidden
+    local size = hidden and 0 or C.boneMarkerSize
+    for _, h in ipairs(rig.markers) do
+        if valid(h) then h:setSize(Vector(size, size, size)) end
     end
-    if not p.GunLeft then n = n + 1 end
-    if not p.GunRight then n = n + 1 end
-    return n
+end
+local function requiredHolos()
+    return 20 -- 11 invisible joints + 9 independent point markers
 end
 local function setup(p)
     local b = p.Base
     local body = partJoint(p.Pelvis, b, b:localToWorld(C.offset), b:getAngles())
     rig.body = body
-    if not p.Pelvis then preview(body, Vector(0, 0, 0), Vector(30, C.legWidth*2, 18)) end
+    marker(body)
     local function leg(hip, thigh, foot, side)
         local root = joint(body, body:localToWorld(Vector(C.hipForward, side * (C.legWidth + C.hipSide), -C.hipHeight)), body:getAngles())
         local upper = partJoint(hip, root, root:getPos(), root:getAngles())
         local lower = partJoint(thigh, upper, upper:localToWorld(Vector(C.kneeOffset, 0, C.thigh)), upper:getAngles())
         local toe = partJoint(foot, lower, lower:localToWorld(Vector(C.footOffset, 0, C.shin)), lower:getAngles())
-        if not hip then preview(upper, Vector(C.kneeOffset/2, 0, C.thigh/2), Vector(14, 14, C.thigh)) end
-        if not thigh then preview(lower, Vector(C.footOffset/2, 0, C.shin/2), Vector(12, 12, C.shin)) end
-        if not foot then preview(toe, Vector(7, 0, 0), Vector(28, 18, 8)) end
+        marker(upper)
+        marker(lower)
+        marker(toe)
         return {root = root, upper = upper, lower = lower, toe = toe}
     end
     rig.left = leg(p.LHip, p.LThigh, p.LFoot, 1)
     rig.right = leg(p.RHip, p.RThigh, p.RFoot, -1)
     rig.gunLeft = partJoint(p.GunLeft, b, b:localToWorld(C.armLeft + C.armOffset), b:localToWorldAngles(Angle(35, 25, 25)))
     rig.gunRight = partJoint(p.GunRight, b, b:localToWorld(C.armRight + C.armOffset), b:localToWorldAngles(Angle(35, -25, -25)))
-    if not p.GunLeft then preview(rig.gunLeft, Vector(20, 0, 0), Vector(40, 12, 12)) end
-    if not p.GunRight then preview(rig.gunRight, Vector(20, 0, 0), Vector(40, 12, 12)) end
+    marker(rig.gunLeft)
+    marker(rig.gunRight)
 
     wire.ports.BonePelvis = body
     wire.ports.BoneLHip, wire.ports.BoneLKnee, wire.ports.BoneLFoot = rig.left.upper, rig.left.lower, rig.left.toe
@@ -323,65 +333,40 @@ local function standingAt(x, y, referenceZ, groundFilter)
     return Vector(x, y, z + C.standHeight - C.offset.z)
 end
 
-local function footHome(body, side, groundFilter)
-    local p = body:localToWorld(Vector(C.kneeForward, side*C.stanceWidth, -C.height))
-    local z = floorAt(p, groundFilter)
-    if z then return Vector(p.x, p.y, z + C.footGroundOffset) end
-    return p
-end
-
--- One foot stays planted in world space while the other swings and replants.
-local function updateLegs(body, now, velocity, groundFilter, reset)
-    local left, right = rig.left, rig.right
-    local lh = footHome(body, 1, groundFilter)
-    local rh = footHome(body, -1, groundFilter)
-    if reset or not left.footPos or not right.footPos then
-        left.footPos, right.footPos, rig.step = lh, rh, nil
-        rig.nextLeg = 1
+-- Both feet slide together near the ground instead of lifting in walking steps.
+-- The body crouches and leans with the smoothed motion vector, AC-style.
+local function updateGlide(b, body, dt, velocity, groundFilter, reset)
+    local blend = clamp(dt * C.glideSmooth, 0, 1)
+    if reset then rig.glideVelocity = Vector(0, 0, 0) end
+    rig.glideVelocity = math.lerpVector(blend, rig.glideVelocity, horiz(velocity))
+    local localVel = b:worldToLocal(b:getPos() + rig.glideVelocity) - b:worldToLocal(b:getPos())
+    local forward = clamp(localVel.x / C.maxSpeed, -1, 1)
+    local side = clamp(localVel.y / C.maxSpeed, -1, 1)
+    local amount = clamp(rig.glideVelocity:getLength() / C.maxSpeed, 0, 1)
+    body:setPos(b:localToWorld(C.offset + Vector(0, 0, -amount*C.glideCrouch)))
+    body:setAngles(b:localToWorldAngles(Angle(forward*C.glidePitch, 0, -side*C.glideRoll)))
+    local trail = rig.glideVelocity * (-C.glideTrail / C.maxSpeed)
+    local function slideFoot(leg, sign)
+        local goal = body:localToWorld(Vector(C.kneeForward, sign*C.stanceWidth, -C.height)) + trail
+        if reset or not leg.footPos then leg.footPos = goal end
+        local p = math.lerpVector(blend, leg.footPos, goal)
+        local floorZ = floorAt(p, groundFilter)
+        if floorZ then p = Vector(p.x, p.y, floorZ + C.footGroundOffset) end
+        leg.footPos = p
+        ik(leg, p)
+        leg.toe:setAngles(Angle(0, b:getAngles().y, 0))
     end
-    local step = rig.step
-    if step then
-        local t = clamp((now - step.start) / C.stepTime, 0, 1)
-        local blend = t*t*(3 - 2*t)
-        step.leg.footPos = step.from + (step.to - step.from)*blend
-            + Vector(0, 0, math.sin(t*math.pi)*C.stepHeight)
-        if t >= 1 then
-            step.leg.footPos = step.to
-            rig.step = nil
-            rig.nextLeg = step.side == 1 and -1 or 1
-        end
-    end
-    if not rig.step then
-        local eL = horiz(left.footPos - lh):getLength()
-        local eR = horiz(right.footPos - rh):getLength()
-        if math.max(eL, eR) > C.stepDistance then
-            local side = rig.nextLeg
-            if side == 1 and eL < C.stepDistance * 0.5 then side = -1 end
-            if side == -1 and eR < C.stepDistance * 0.5 then side = 1 end
-            local leg, home = side == 1 and left or right, side == 1 and lh or rh
-            local lead = norm(horiz(velocity)) * math.min(C.stepLead, horiz(velocity):getLength()*C.stepTime*0.5)
-            local target = home + lead
-            local floorZ = floorAt(target, groundFilter)
-            if floorZ then
-                target = Vector(target.x, target.y, floorZ + C.footGroundOffset)
-                rig.step = {leg = leg, side = side, from = leg.footPos, to = target, start = now}
-            end
-        end
-    end
-    ik(left, left.footPos)
-    ik(right, right.footPos)
-    local footAng = Angle(0, body:getAngles().y, 0)
-    left.toe:setAngles(footAng)
-    right.toe:setAngles(footAng)
+    slideFoot(rig.left, 1)
+    slideFoot(rig.right, -1)
 end
 
 -- Trace one candidate per update. Never blacklist the owner in the occupancy
 -- hull; other players and props also block the destination.
-local function teleportCandidate(b, ply, pos, groundFilter, collisionFilter, now)
+local function teleportCandidate(ply, groundFilter, collisionFilter, now)
     if now < (rig.nextTeleport or 0) then return nil end
-    local away = norm(horiz(pos - ply:getPos()))
-    if away:isZero() then away = Vector(1, 0, 0) end
-    local heading = away:getAngle().y + rig.teleportIndex*45
+    local right = Angle(0, rig.ownerHeading, 0):getRight() * rig.side
+    local offsets = {0, 45, -45, 90, -90, 135, -135, 180}
+    local heading = right:getAngle().y + offsets[rig.teleportIndex + 1]
     local direction = Angle(0, heading, 0):getForward()
     local point = ply:getPos() + direction*C.teleportRadius
     local dest = standingAt(point.x, point.y, ply:getPos().z + 100, groundFilter)
@@ -444,16 +429,17 @@ local function update()
     if not rig then
         local p, why = collectInputs()
         if not p then stopOutputs() setStatus(why) return end
-        if hologram.hologramsLeft() < requiredHolos(p) then
-            stopOutputs() setStatus("Недостаточно квоты hologram: требуется " .. requiredHolos(p)) return
+        if hologram.hologramsLeft() < requiredHolos() then
+            stopOutputs() setStatus("Недостаточно квоты hologram: требуется " .. requiredHolos()) return
         end
         local b = p.Base
         local mins, maxs = b:obbMins(), b:obbMaxs()
         local halfX = math.max(math.abs(mins.x), math.abs(maxs.x))
         local halfY = math.max(math.abs(mins.y), math.abs(maxs.y))
         local radius = math.max(8, math.sqrt(halfX*halfX + halfY*halfY))
-        rig = {parts = p, holos = {}, saved = {}, building = true, sampleTime = now,
+        rig = {parts = p, holos = {}, markers = {}, saved = {}, building = true, sampleTime = now,
             baseWasFrozen = b:isFrozen(), baseManaged = true, armBlend = 0, speed = 0,
+            glideVelocity = Vector(0, 0, 0), side = nil, foreOffset = -C.sideBack,
             teleportIndex = 0, following = false, placed = false,
             hullMin = Vector(-radius, -radius, mins.z + 1),
             hullMax = Vector(radius, radius, maxs.z)}
@@ -496,7 +482,7 @@ local function update()
         return
     end
     if not valid(ply) or not ply:isAlive() or b:isPlayerHolding() then
-        rig.placed, rig.step, rig.armBlend, rig.speed = false, nil, 0, 0
+        rig.placed, rig.armBlend, rig.speed = false, 0, 0
         stopOutputs()
         setStatus("Ожидание: владелец мёртв или Base удерживается")
         return
@@ -513,20 +499,54 @@ local function update()
         rig.nextWeldScan = now + 1
     end
     local groundFilter, collisionFilter = buildFilter(true), buildFilter(false)
+    showMarkers()
     local pos, yaw = b:getPos(), b:getAngles().y
     local playerPos = ply:getPos()
-    local distance = horiz(playerPos - pos):getLength()
-    wire.ports.TargetPos = playerPos
+    local relative = horiz(pos - playerPos)
+    local distance = relative:getLength()
+    local ownerVel = horiz(ply:getVelocity())
+    local desiredHeading = ownerVel:getLength() > 30 and ownerVel:getAngle().y or ply:getEyeAngles().y
+    if not rig.ownerHeading then rig.ownerHeading = desiredHeading end
+    rig.ownerHeading = math.approachAngle(rig.ownerHeading, desiredHeading, C.headingSpeed*dt)
+    local frame = Angle(0, rig.ownerHeading, 0)
+    local forward, right = frame:getForward(), frame:getRight()
+    if not rig.side then
+        rig.side = relative:dot(right) >= 0 and 1 or -1
+        rig.nextReposition = now + C.repositionInterval
+    end
+    if distance < C.keepAway and not rig.evading then
+        -- Pick the nearer side first, then retreat radially instead of crossing
+        -- through the owner to get to the opposite side.
+        if relative:getLength() > 1 then rig.side = relative:dot(right) >= 0 and 1 or -1 end
+        rig.evading, rig.following = true, true
+        rig.foreOffset = -C.sideBack
+        rig.nextReposition = now + C.repositionInterval
+        rig.avoidDir, rig.avoidUntil = nil, 0
+    elseif rig.evading and distance >= C.keepAway + 34 then
+        rig.evading = false
+    end
+    if not rig.evading and distance < C.sideDistance + 200 and now >= rig.nextReposition then
+        -- Make small forward/back changes while remaining on the same flank.
+        rig.roamSign = -(rig.roamSign or -1)
+        rig.foreOffset = -C.sideBack + rig.roamSign*C.sideWander
+        rig.nextReposition = now + C.repositionInterval
+    end
+    local target = playerPos + right * (rig.side*C.sideDistance) + forward*rig.foreOffset
+    if rig.evading then
+        local away = norm(relative)
+        if away:isZero() then away = right * rig.side end
+        target = pos + away * math.max(0, C.keepAway + 35 - distance)
+    end
+    wire.ports.TargetPos = target
     wire.ports.Teleported = 0
     local resetFeet, teleported = false, false
     if distance > C.teleportDistance then
-        local dest = teleportCandidate(b, ply, pos, groundFilter, collisionFilter, now)
+        local dest = teleportCandidate(ply, groundFilter, collisionFilter, now)
         if dest then
             pos = dest
-            local facing = horiz(playerPos - pos)
-            if not facing:isZero() then yaw = facing:getAngle().y - C.forwardYawOffset end
+            yaw = rig.ownerHeading - C.forwardYawOffset
             moveBase(pos, yaw)
-            rig.placed, rig.speed, rig.step, rig.following = true, 0, nil, false
+            rig.placed, rig.speed, rig.following, rig.evading = true, 0, false, false
             rig.nextTeleport = now + C.teleportRetry
             rig.teleportIndex = 0
             wire.ports.Teleported = 1
@@ -549,16 +569,23 @@ local function update()
     local groundZ = floorAt(pos, groundFilter)
     local grounded = rig.placed and groundZ ~= nil and math.abs(pos.z - (groundZ + C.standHeight - C.offset.z)) < C.maxStep + 2
     local moving = false
-    if distance > C.followResume then rig.following = true end
-    if distance < C.followStop then rig.following = false end
+    local goalDelta = horiz(target - pos)
+    local goalDistance = goalDelta:getLength()
+    if rig.evading or goalDistance > C.positionResume then rig.following = true end
+    if not rig.evading and goalDistance < C.positionStop then rig.following = false end
     local travel = Vector(0, 0, 0)
-    if rig.following and grounded and not teleported and distance <= C.teleportDistance then
-        local dir = norm(horiz(playerPos - pos))
+    if rig.following and grounded and not teleported and distance <= C.teleportDistance and goalDistance > 0.01 then
+        local dir = norm(goalDelta)
+        local function respectsOwner(point)
+            local newDistance = horiz(point - playerPos):getLength()
+            if distance < C.keepAway then return newDistance >= distance - 0.01 end
+            return newDistance >= C.keepAway
+        end
         local function clearDirection(d)
             local point = pos + d*C.avoidProbe
             local candidate = standingAt(point.x, point.y, pos.z, groundFilter)
             return candidate and math.abs(candidate.z - pos.z) <= C.maxStep
-                and hullClear(pos, candidate, collisionFilter)
+                and respectsOwner(candidate) and hullClear(pos, candidate, collisionFilter)
         end
         if rig.avoidUntil and now < rig.avoidUntil and clearDirection(rig.avoidDir) then
             dir = rig.avoidDir
@@ -577,31 +604,44 @@ local function update()
         else
             rig.avoidDir, rig.avoidUntil = nil, 0
         end
-        local goalYaw = not dir:isZero() and dir:getAngle().y - C.forwardYawOffset or yaw
-        yaw = math.approachAngle(yaw, goalYaw, C.turnSpeed*dt)
-        local yawError = math.abs(math.angleDifference(goalYaw, yaw))
-        -- Never translate backwards while turning to face the direction of travel.
-        if yawError < 45 then
-            rig.speed = math.approach(rig.speed, C.maxSpeed, C.acceleration*dt)
-            local length = math.min(rig.speed*dt, math.max(0, distance - C.followStop))
-            local nextXY = pos + dir*length
-            local candidate = standingAt(nextXY.x, nextXY.y, pos.z, groundFilter)
-            if candidate and math.abs(candidate.z - pos.z) <= C.maxStep
-                and hullClear(pos, candidate, collisionFilter) then
-                travel = candidate - pos
-                pos, moving = candidate, horiz(travel):getLength() > 0.01
-            else
-                rig.speed = 0
+        -- Near the owner face their heading while strafing. When far away,
+        -- face the route. No turn-in-place or walking cycle is required.
+        local facing = distance > C.farFaceDistance and not dir:isZero()
+            and dir:getAngle().y or rig.ownerHeading
+        yaw = math.approachAngle(yaw, facing - C.forwardYawOffset, C.turnSpeed*dt)
+        rig.speed = math.approach(rig.speed, C.maxSpeed, C.acceleration*dt)
+        local stop = rig.evading and 0 or C.positionStop
+        local length = math.min(rig.speed*dt, math.max(0, goalDistance - stop))
+        local nextXY = pos + dir*length
+        local candidate = standingAt(nextXY.x, nextXY.y, pos.z, groundFilter)
+        if not dir:isZero() and candidate and math.abs(candidate.z - pos.z) <= C.maxStep
+            and respectsOwner(candidate) and hullClear(pos, candidate, collisionFilter) then
+            travel = candidate - pos
+            pos, moving = candidate, horiz(travel):getLength() > 0.01
+        else
+            rig.speed = 0
+        end
+        if moving then
+            rig.blockedSince = nil
+        elseif not rig.evading then
+            rig.blockedSince = rig.blockedSince or now
+            if now - rig.blockedSince > C.sideSwitchBlocked then
+                local other = playerPos - right * (rig.side*C.sideDistance) + forward*rig.foreOffset
+                local stand = standingAt(other.x, other.y, playerPos.z + 100, groundFilter)
+                if stand and hullClear(stand, stand, collisionFilter) then
+                    rig.side = -rig.side
+                    rig.avoidDir, rig.avoidUntil = nil, 0
+                end
+                rig.blockedSince = now
             end
-        else rig.speed = 0 end
+        end
         moveBase(pos, yaw)
     else
         rig.speed = 0
+        rig.blockedSince = nil
     end
     local body = rig.body
-    body:setPos(b:localToWorld(C.offset))
-    body:setAngles(Angle(0, yaw, 0))
-    updateLegs(body, now, dt > 0 and travel*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
+    updateGlide(b, body, dt, dt > 0 and travel*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
     updateArms(b, ply, dt, groundFilter, collisionFilter, teleported)
     wire.ports.Active = 1
     wire.ports.Grounded = grounded and 1 or 0
@@ -613,7 +653,7 @@ local function update()
     elseif not grounded then
         setStatus("Нет подходящей поверхности под Base")
     elseif rig.following and not moving then
-        setStatus("Поворот или путь к игроку закрыт")
+        setStatus("Путь к боковой позиции закрыт")
     else
         setStatus("Работает")
     end

@@ -24,20 +24,21 @@ https://wiki.facepunch.com/gmod/Default_Effects
    При преграде он пытается обойти её или сменить фланг; после долгого застревания
    ищет безопасное место для восстановления. Это не navmesh и не гарантированный
    поиск пути по сложной карте. Настройки находятся ниже.
-4. При удержании F ОБЕ руки поднимаются и наводятся на взгляд владельца; только
+4. При удержании X ОБЕ руки поднимаются и наводятся на взгляд владельца; только
    после подъёма на Wire-выходы FireLeft и FireRight подаётся 1. Fire = их ИЛИ.
    Подключите эти NORMAL-выходы к входам стрельбы вашего оружия вручную. Можно
-   подавать FireCommand=1 вместо F. Чип не создаёт оружие и не подключает его сам.
-   Для F разрешите владельцу клиентское permission input. Фонарик тоже может включаться.
+   подавать FireCommand=1 вместо X. Чип не создаёт оружие и не подключает его сам.
+   Для X разрешите владельцу клиентское permission input.
 5. Pelvis, LHip, LThigh, LFoot, RHip, RThigh, RFoot и GunLeft/GunRight -
    НЕОБЯЗАТЕЛЬНЫЕ ENTITY-входы для ваших пропов, как в E2. Настраивайте их при
-   выключенном мехе. Мелкие кубики - только маркеры костей, между ними нет
-   деталей. HideBones=1 скрывает маркеры, но оставляет кости и анимации.
+   выключенном мехе. На ногах кубики показывают суставы, на руках тонкие
+   сегменты обозначают сами кости, а не физические соединения. HideBones=1
+   скрывает эти визуальные кости, но оставляет шарниры и анимации.
    Оси и размеры моделей могут потребовать настройки offset и размеров ниже. Все детали
    должны быть разными, принадлежащими вам и без мешающих физических связей.
    BonePelvis, BoneLHip, BoneLKnee, BoneLFoot, BoneRHip, BoneRKnee, BoneRFoot,
    BoneGunLeft/BoneGunRight и BoneL/RShoulder, BoneL/RElbow - выходы шарниров.
-   Все ноги и руки визуальные; отдельные маркеры без соединительных деталей.
+   Все ноги и руки визуальные; дополнительные физические соединения не создаются.
    Для пыли/искр нужно разрешение effect.create; без него мех продолжает работать.
 6. При изменении входов, удалении или перекомпиляции сначала выключите чип.
    Исходные родители деталей восстанавливаются без bone/attachment привязок.
@@ -57,8 +58,7 @@ local C = {
     thigh = 60, shin = 50, footGroundOffset = 10,
     hipForward = 0, hipHeight = 0, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
-    armOffset = Vector(-5, 0, -20),
-    armRight = Vector(-5, -80, 60), armLeft = Vector(-5, 80, 60),
+    armLength = 36, armWidth = 7,
     sideDistance = 300, sideBack = 65,
     positionStop = 28, positionResume = 48, keepAway = 185,
     sideSwitchMin = 11, sideSwitchMax = 16, sideSwitchRetry = 3,
@@ -68,19 +68,19 @@ local C = {
     avoidProbe = 90, avoidLock = 0.7, sideSwitchBlocked = 3,
     recoveryDelay = 6, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
-    glideTrail = 6, glideCrouch = 2, glidePitch = 4, glideRoll = 4,
+    glideTrail = 4,
     glideSmooth = 6, footFloorAdjust = 3,
     boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
-    armRaiseTime = 0.3, aimRange = 16000, muzzleOwnerSafety = true,
+    armRaiseTime = 0.45, aimRange = 16000, muzzleOwnerSafety = true,
     effects = true, dustInterval = 0.35, sparksInterval = 0.8,
 }
 
 if CLIENT then
     if player() ~= owner() then return end
-    setupPermissionRequest({"input"}, "Разрешить F для управления огнём меха", true)
+    setupPermissionRequest({"input"}, "Allow the X key to fire the mech", true)
     timer.create("mech_fire_key", 0.1, 0, function()
-        local down = hasPermission("input") and input.isKeyDown(KEY.F)
+        local down = hasPermission("input") and input.isKeyDown(KEY.X)
         net.start("mech_fire")
         net.writeBool(down and true or false)
         net.send()
@@ -109,6 +109,15 @@ net.receive("mech_fire", function(_, sender)
 end)
 
 local rig, failed, failedUntil, wasEnabled = nil, false, 0, false
+local updateStage, nextUpdateAttempt = "startup", 0
+local lastErrorPrint = -100
+local function errorText(err)
+    -- Starfall pcall may return a sanitized SFError table rather than a string.
+    if type(err) == "table" then
+        err = err.message or err.msg or "unknown Starfall error"
+    end
+    return string.sub(string.gsub(tostring(err), "[^%w%p ]", "?"), 1, 220)
+end
 local clamp, deg = math.clamp, math.deg
 local function valid(e) return e ~= nil and e:isValid() end
 local function horiz(v) return Vector(v.x, v.y, 0) end
@@ -175,7 +184,7 @@ end
 
 local function makeHolo(pos, ang, parent)
     local h = hologram.create(pos, ang, "models/hunter/blocks/cube025x025x025.mdl", Vector(0, 0, 0))
-    if not valid(h) then error("Не удалось создать hologram") end
+    if not valid(h) then error("Could not create hologram") end
     rig.holos[#rig.holos + 1] = h
     if parent then h:setParent(parent) end
     -- Spread creation across ticks to avoid a large one-frame CPU spike.
@@ -203,18 +212,18 @@ end
 local function collectInputs()
     local p, seen = {}, {}
     local b = wire.ports.Base
-    if not valid(b) then return nil, "Подключите физический проп к входу Base" end
-    if b == chip() or b:isPlayer() or b:isNPC() or b:getClass() == "worldspawn" then return nil, "Base должен быть отдельным пропом" end
-    if valid(b:getParent()) then return nil, "У Base не должно быть родителя" end
-    if not b:isValidPhys() then return nil, "У Base нет физического объекта" end
-    if b:isPlayerHolding() then return nil, "Отпустите Base физганом" end
+    if not valid(b) then return nil, "Connect a physics prop to Base" end
+    if b == chip() or b:isPlayer() or b:isNPC() or b:getClass() == "worldspawn" then return nil, "Base must be a separate prop" end
+    if valid(b:getParent()) then return nil, "Base must not have a parent" end
+    if not b:isValidPhys() then return nil, "Base has no physics object" end
+    if b:isPlayerHolding() then return nil, "Release Base from the physgun or gravity gun" end
     p.Base, seen[b] = b, true
     local optional = {"Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight"}
     for _, name in ipairs(optional) do
         local e = wire.ports[name]
         if valid(e) then
             if e == chip() or e:isPlayer() or e:isNPC() or e:getClass() == "worldspawn" or seen[e] then
-                return nil, "Нужны разные пропы, не игроки и не карта: " .. name
+                return nil, "Each part must be a different prop: " .. name
             end
             seen[e] = true
             p[name] = e
@@ -223,24 +232,24 @@ local function collectInputs()
     return p
 end
 
--- Keep the internal E2-style joint hierarchy, but display only small separate
--- point markers. There are deliberately no preview limbs or connecting bars.
+-- Keep the internal E2-style joints. Leg joints have small markers; arm
+-- joints have visible bone segments, not physical constraints or connectors.
 local function marker(parent)
     local h = makeHolo(parent:getPos(), parent:getAngles(), parent)
-    h:setSize(Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize))
-    rig.markers[#rig.markers + 1] = h
+    local size = Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize)
+    h:setSize(size)
+    rig.markers[#rig.markers + 1] = {h = h, size = size}
 end
 local function showMarkers()
     local hidden = wire.ports.HideBones ~= 0
     if rig.markersHidden == hidden then return end
     rig.markersHidden = hidden
-    local size = hidden and 0 or C.boneMarkerSize
-    for _, h in ipairs(rig.markers) do
-        if valid(h) then h:setSize(Vector(size, size, size)) end
+    for _, entry in ipairs(rig.markers) do
+        if valid(entry.h) then entry.h:setSize(hidden and Vector(0, 0, 0) or entry.size) end
     end
 end
 local function requiredHolos()
-    return 28 -- 15 invisible joints + 13 independent point markers
+    return 28 -- 15 invisible joints + 9 markers + 4 visible arm bones
 end
 local function setup(p)
     local b = p.Base
@@ -259,15 +268,23 @@ local function setup(p)
     end
     rig.left = leg(p.LHip, p.LThigh, p.LFoot, 1)
     rig.right = leg(p.RHip, p.RThigh, p.RFoot, -1)
-    rig.gunLeft = partJoint(p.GunLeft, b, b:localToWorld(C.armLeft + C.armOffset), b:localToWorldAngles(Angle(35, 25, 25)))
-    rig.gunRight = partJoint(p.GunRight, b, b:localToWorld(C.armRight + C.armOffset), b:localToWorldAngles(Angle(35, -25, -25)))
+    rig.gunLeft = partJoint(p.GunLeft, b, b:localToWorld(Vector(8, 67, -5)), b:getAngles())
+    rig.gunRight = partJoint(p.GunRight, b, b:localToWorld(Vector(8, -67, -5)), b:getAngles())
     marker(rig.gunLeft)
     marker(rig.gunRight)
     local function arm(side)
-        local shoulder = joint(b, b:localToWorld(Vector(0, side*48, 48)), b:getAngles())
-        local elbow = joint(b, b:localToWorld(Vector(0, side*65, 27)), b:getAngles())
-        marker(shoulder)
-        marker(elbow)
+        local shoulder = joint(b, b:localToWorld(Vector(0, side*55, 50)), b:getAngles())
+        local elbow = joint(b, b:localToWorld(Vector(5, side*61, 20)), b:getAngles())
+        -- Visible bone segments are the arm itself, not extra connector props.
+        -- Their parents are the two animated joints; +X is the bone axis.
+        local function segment(parent)
+            local h = makeHolo(parent:localToWorld(Vector(C.armLength/2, 0, 0)), parent:getAngles(), parent)
+            local size = Vector(C.armLength - 1, C.armWidth, C.armWidth)
+            h:setSize(size)
+            rig.markers[#rig.markers + 1] = {h = h, size = size}
+        end
+        segment(shoulder)
+        segment(elbow)
         return {shoulder = shoulder, elbow = elbow}
     end
     rig.armLeft, rig.armRight = arm(1), arm(-1)
@@ -322,7 +339,7 @@ end
 -- PhysObj:setPos/setAngles interpolate clientside, unlike Entity:setPos.
 local function moveBase(pos, yaw)
     local phys = rig.parts.Base:getPhysicsObject()
-    if not phys:isValid() then error("У Base нет физического объекта") end
+    if not phys:isValid() then error("Base has no physics object") end
     phys:setPos(pos)
     phys:setAngles(Angle(0, yaw, 0))
 end
@@ -356,7 +373,7 @@ local function standingAt(x, y, referenceZ, groundFilter)
 end
 
 -- Fixed stance in the body frame: both feet rotate with the pelvis rather
--- than lagging in world space. The only animation is a small, smoothed lean.
+-- than lagging in world space. Both legs maintain a consistent stance during gliding.
 local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     local blend = clamp(dt * C.glideSmooth, 0, 1)
     if reset then rig.glideVelocity = Vector(0, 0, 0) end
@@ -364,10 +381,10 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     local localVel = b:worldToLocal(b:getPos() + rig.glideVelocity) - b:worldToLocal(b:getPos())
     local forward = clamp(localVel.x / C.maxSpeed, -1, 1)
     local side = clamp(localVel.y / C.maxSpeed, -1, 1)
-    local amount = clamp(rig.glideVelocity:getLength() / C.maxSpeed, 0, 1)
-    body:setPos(b:localToWorld(C.offset + Vector(0, 0, -amount*C.glideCrouch)))
-    local idle = math.sin(timer.curtime()*1.2) * (1 - amount)
-    body:setAngles(b:localToWorldAngles(Angle(forward*C.glidePitch + idle*0.7, 0, -side*C.glideRoll + idle*0.5)))
+    -- The entire rig shares the base orientation. Rotating only the pelvis
+    -- made everything below it visibly twist while the upper body stayed still.
+    body:setPos(b:localToWorld(C.offset))
+    body:setAngles(b:getAngles())
     local function slideFoot(leg, sign)
         local p = body:localToWorld(Vector(C.kneeForward - forward*C.glideTrail,
             sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
@@ -454,23 +471,40 @@ local function updateArms(b, ply, dt, groundFilter, collisionFilter, blocked)
     local aimTrace = trace.line(start, start + eye:getForward()*C.aimRange, groundFilter)
     local aim = aimTrace.HitPos
     wire.ports.AimPos = aim
-    local function aimGun(h, arm, sign, offset, stow)
+    local function aimGun(h, arm, sign)
         local recoil = requested and rig.armBlend > 0.99 and (0.5 + 0.5*math.sin(timer.curtime()*18))*2 or 0
-        local sway = math.sin(timer.curtime()*1.4 + sign)*1.5 * (1-rig.armBlend)
-        h:setPos(b:localToWorld(offset + C.armOffset + Vector(18*rig.armBlend - recoil, 0, 16*rig.armBlend + sway)))
-        local rest = b:localToWorldAngles(stow)
-        local dir = aim - h:getPos()
-        local target = dir:getLength() > 1 and dir:getAngle() or rest
-        h:setAngles(math.lerpAngle(rig.armBlend, rest, target))
-        local shoulder = b:localToWorld(Vector(0, sign*48, 48))
-        local elbow = math.lerpVector(0.5, shoulder, h:getPos()) + b:localToWorld(Vector(0, 0, -14)) - b:getPos()
+        local shoulderLocal = Vector(0, sign*55, 50)
+        local restHand = Vector(8, sign*67, -5)
+        local aimedHand = Vector(62 - recoil, sign*67, 48)
+        local shoulder = b:localToWorld(shoulderLocal)
+        local hand = b:localToWorld(math.lerpVector(rig.armBlend, restHand, aimedHand))
+        local span = hand - shoulder
+        local distance = math.min(span:getLength(), 2*C.armLength - 0.01)
+        local direction = norm(span)
+        hand = shoulder + direction*distance
+        -- Fixed-length two-bone arm: elbow lies on the bend plane, not at
+        -- an arbitrary triangular offset. It bends forward when hanging and
+        -- downwards while raised; segment lengths remain constant.
+        local down = b:localToWorld(Vector(0, 0, -1)) - b:getPos()
+        local bend = norm(down - direction*down:dot(direction))
+        if bend:isZero() then
+            local forward = b:localToWorld(Vector(1, 0, 0)) - b:getPos()
+            bend = norm(forward - direction*forward:dot(direction))
+        end
+        local elbow = shoulder + direction*(distance*0.5)
+            + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
         arm.shoulder:setPos(shoulder)
         arm.shoulder:setAngles((elbow - shoulder):getAngle())
         arm.elbow:setPos(elbow)
-        arm.elbow:setAngles((h:getPos() - elbow):getAngle())
+        arm.elbow:setAngles((hand - elbow):getAngle())
+        h:setPos(hand)
+        local rest = b:localToWorldAngles(Angle(55, 0, 0))
+        local aimDir = aim - hand
+        local target = aimDir:getLength() > 1 and aimDir:getAngle() or rest
+        h:setAngles(math.lerpAngle(rig.armBlend, rest, target))
     end
-    aimGun(rig.gunLeft, rig.armLeft, 1, C.armLeft, Angle(35, 25, 25))
-    aimGun(rig.gunRight, rig.armRight, -1, C.armRight, Angle(35, -25, -25))
+    aimGun(rig.gunLeft, rig.armLeft, 1)
+    aimGun(rig.gunRight, rig.armRight, -1)
     local ready = requested and rig.armBlend >= 0.999
     local fl = ready and safeFireFrom(rig.gunLeft, aim, collisionFilter)
     local fr = ready and safeFireFrom(rig.gunRight, aim, collisionFilter)
@@ -495,7 +529,7 @@ local function glideEffects(now, grounded, realDelta, dt, groundFilter)
         end)
         if not ok and not rig.fxWarned then
             rig.fxWarned = true
-            pcall(print, "[Mech] Эффекты недоступны: проверьте разрешение effect.create и настройки сервера")
+            pcall(print, "[Mech] Effects unavailable: check effect.create permission and server settings")
         end
     end
     if now >= (rig.nextDust or 0) then
@@ -510,19 +544,20 @@ local function glideEffects(now, grounded, realDelta, dt, groundFilter)
 end
 
 local function update()
+    updateStage = "inputs"
     local now = timer.curtime()
     local okWire, connected = pcall(wire.isConnected, chip(), "Enable")
     if not okWire then
         if rig then cleanup() end
         stopOutputs()
-        setStatus("Нет доступа wire.getInputs: " .. tostring(connected))
+        setStatus("No wire.getInputs access: " .. errorText(connected))
         return
     end
     local enabled = wire.ports.Disable == 0 and (not connected or wire.ports.Enable ~= 0)
     if not enabled then
         if rig then cleanup() end
         stopOutputs()
-        setStatus("Выключен")
+        setStatus("Disabled")
         wasEnabled, failed = false, false
         return
     end
@@ -534,10 +569,11 @@ local function update()
         failed = false -- retry transient failures without a physgun click
     end
     if not rig then
+        updateStage = "setup"
         local p, why = collectInputs()
         if not p then stopOutputs() setStatus(why) return end
         if hologram.hologramsLeft() < requiredHolos() then
-            stopOutputs() setStatus("Недостаточно квоты hologram: требуется " .. requiredHolos()) return
+            stopOutputs() setStatus("Not enough hologram quota; required: " .. requiredHolos()) return
         end
         local b = p.Base
         local mins, maxs = b:obbMins(), b:obbMaxs()
@@ -554,38 +590,40 @@ local function update()
         b:getPhysicsObject():setVelocity(Vector(0, 0, 0))
         rig.builder = coroutine.create(function() setup(p) end)
         stopOutputs()
-        setStatus("Создание костей...")
+        setStatus("Creating bones...")
     end
     if rig.building then
+        updateStage = "setup"
         if valid(rig.parts.Base) and rig.parts.Base:isPlayerHolding() then
             stopOutputs()
-            setStatus("Отпустите Base для создания костей")
+            setStatus("Release Base to finish creating bones")
             return
         end
         for _, part in pairs(rig.parts) do
             if not valid(part) then
                 cleanup() failed, failedUntil = true, now + 10 stopOutputs()
-                setStatus("Деталь удалена при создании костей; автоповтор через 10 секунд")
+                setStatus("Part removed while creating bones; retry in 10 seconds")
                 return
             end
         end
         local ok, err = pcall(coroutine.resume, rig.builder)
         if not ok then
             cleanup() failed, failedUntil = true, now + 10 stopOutputs()
-            setStatus("Ошибка установки: " .. tostring(err))
+            setStatus("Setup error (retry in 10 seconds): " .. errorText(err))
             return
         end
         if coroutine.status(rig.builder) ~= "dead" then return end
         rig.builder, rig.building = nil, false
         rig.sampleTime = now
     end
+    updateStage = "validate"
     local p, b, ply = rig.parts, rig.parts.Base, owner()
     local bad = not valid(b)
     for _, part in pairs(p) do if not valid(part) then bad = true end end
     for _, h in ipairs(rig.holos) do if not valid(h) then bad = true end end
     if bad or not b:isValidPhys() then
         cleanup() failed, failedUntil = true, now + 10 stopOutputs()
-        setStatus("Деталь удалена: автоповтор через 10 секунд")
+        setStatus("Part removed or physics invalid; retry in 10 seconds")
         return
     end
     if not valid(ply) or not ply:isAlive() or b:isPlayerHolding() then
@@ -594,7 +632,7 @@ local function update()
         rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
         rig.unplacedSince, rig.netProgress, rig.moveDir = nil, 0, nil
         stopOutputs()
-        setStatus("Ожидание: владелец мёртв или Base удерживается")
+        setStatus("Waiting: owner dead or Base held")
         return
     end
     if not b:isFrozen() then
@@ -604,12 +642,14 @@ local function update()
     end
     local dt = clamp(now - rig.sampleTime, 0, 0.1)
     rig.sampleTime = now
+    updateStage = "collision filters"
     if not rig.nextWeldScan or now >= rig.nextWeldScan then
         rig.welded = b:getAllConstrained({Weld = true})
         rig.nextWeldScan = now + 1
     end
     local groundFilter, collisionFilter = buildFilter(true), buildFilter(false)
     showMarkers()
+    updateStage = "navigation"
     local pos, yaw = b:getPos(), b:getAngles().y
     local playerPos = ply:getPos()
     local relative = horiz(pos - playerPos)
@@ -854,36 +894,54 @@ local function update()
     elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y end
     if faceYaw then yaw = math.approachAngle(yaw, faceYaw - C.forwardYawOffset, C.turnSpeed*dt) end
     if moving or faceYaw then moveBase(pos, yaw) end
+    updateStage = "leg pose"
     local body = rig.body
     updateGlide(b, body, dt, dt > 0 and travel*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
     if not teleported then glideEffects(now, grounded, realDelta, dt, groundFilter) end
+    updateStage = "arms and fire"
     updateArms(b, ply, dt, groundFilter, collisionFilter, teleported)
     wire.ports.Active = 1
     wire.ports.Grounded = grounded and 1 or 0
     wire.ports.Moving = moving and 1 or 0
     if (distance > C.teleportDistance or rig.recoverRequested) and not teleported then
-        setStatus("Поиск безопасного места для восстановления")
+        setStatus("Searching for a safe recovery location")
     elseif not rig.placed then
-        setStatus("Не удалось поставить Base над землёй: проверьте препятствия")
+        setStatus("Cannot place Base above ground; check obstacles")
     elseif not grounded then
-        setStatus("Нет подходящей поверхности под Base")
+        setStatus("No suitable ground below Base")
     elseif rig.following and not moving then
-        setStatus("Путь к боковой позиции закрыт")
+        setStatus("Path to flank is blocked")
     else
-        setStatus("Работает")
+        setStatus("Running")
     end
 end
 
 stopOutputs()
 clearBoneOutputs()
-setStatus("Подключите физический проп к входу Base")
-timer.create("mech_update", 0.033, 0, function()
+setStatus("Connect a physics prop to Base")
+timer.create("mech_update", 0.05, 0, function()
+    local now = timer.curtime()
+    if now < nextUpdateAttempt then return end
     local ok, err = pcall(update)
     if not ok then
-        cleanup()
-        failed, failedUntil = true, timer.curtime() + 10
+        -- Do not rebuild a complete rig on every transient update error.
+        -- Stop firing immediately and retry the SAME rig after a short pause.
+        -- Partial builds cannot safely resume, so only those are cleaned up.
+        if rig and rig.building then
+            pcall(cleanup)
+            failed, failedUntil = true, now + 10
+        end
+        nextUpdateAttempt = now + 0.5
         pcall(stopOutputs)
-        pcall(setStatus, "Ошибка обновления (повтор через 10 сек): " .. tostring(err))
+        local message = "Controller error [" .. updateStage .. "]: " .. errorText(err)
+        pcall(setStatus, message)
+        if now - lastErrorPrint >= 5 then
+            lastErrorPrint = now
+            lastPrinted, lastStatusPrint = message, now
+            pcall(print, "[Mech] " .. message .. " (retrying)")
+        end
+    else
+        nextUpdateAttempt = 0
     end
     pcall(reportStatus)
 end)

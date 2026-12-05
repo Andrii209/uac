@@ -17,6 +17,8 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
    Disable=1 completely shuts down and restores Base's original frozen state.
 3. The mech follows at a flank, switches sides, avoids nearby obstacles, and
    attempts collision-checked recovery or teleportation when stuck or far away.
+   If a nearby owner is on another level it can attempt a short, bounded flight;
+   a blocked ceiling or missing landing surface can prevent reaching the owner.
    This is local avoidance, not navmesh; a blocked map may prevent recovery.
 4. Hold X to raise the guns and aim at the owner's crosshair. Client input
    permission is required. FireCommand=1 is a Wire alternative. Connect Fire,
@@ -32,7 +34,7 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
 6. Requires 30 holograms and permissions wire.setInputs, wire.setOutputs,
    wire.getInputs, hologram.create, hologram.setRenderProperty,
    entities.setParent, entities.enableMotion, entities.setPos,
-   entities.setAngles and entities.setVelocity. See Status and chat for errors.
+   entities.setAngles and entities.setVelocity. See the Status output for errors.
 ]]
 
 local C = {
@@ -54,9 +56,11 @@ local C = {
     avoidProbe = 90, avoidLock = 0.7, navInterval = 0.12, sideSwitchBlocked = 3,
     recoveryDelay = 6, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
-    glideTrail = 7, glideSway = 2.5,
+    glideTrail = 7, glideSway = 2.5, legLean = 7,
     glideSmooth = 6, footDropSpeed = 140, footProbeInterval = 0.075,
-    legPoseInterval = 0.025, armPoseInterval = 0.025,
+    legPoseInterval = 0.04, armPoseInterval = 0.04,
+    flightStartHeight = 65, flightMaxRise = 350, flightRadius = 700,
+    flightVerticalSpeed = 100, flightHorizontalSpeed = 140,
     filterInterval = 0.75, stillTimeout = 3, stillDistance = 10,
     boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
@@ -97,7 +101,6 @@ end)
 
 local rig, failed, failedUntil, wasEnabled = nil, false, 0, false
 local updateStage, nextUpdateAttempt = "startup", 0
-local lastErrorPrint = -100
 local function errorText(err)
     -- Starfall pcall may return a sanitized SFError table rather than a string.
     if type(err) == "table" then
@@ -112,18 +115,11 @@ local function norm(v)
     if v:getLength() < 0.001 then return Vector(0, 0, 0) end
     return v:getNormalized()
 end
-local lastStatus, lastPrinted = nil, nil
-local lastStatusPrint = -100
+local lastStatus = nil
 local function setStatus(s)
     if s ~= lastStatus then
         lastStatus = s
         wire.ports.Status = s
-    end
-end
-local function reportStatus()
-    if lastStatus ~= lastPrinted and timer.curtime() - lastStatusPrint >= 2 then
-        lastStatusPrint, lastPrinted = timer.curtime(), lastStatus
-        pcall(print, "[Mech] " .. lastStatus)
     end
 end
 local boneNames = {"BonePelvis", "BoneLHip", "BoneLKnee", "BoneLFoot",
@@ -376,6 +372,52 @@ local function standingAt(x, y, referenceZ, groundFilter)
     return Vector(x, y, z + C.standHeight - C.offset.z)
 end
 
+-- Only the controlled Base is solid. Each flight step is swept with the same
+-- collision hull as ground navigation, including the owner and other props.
+local function flightStep(pos, target, playerPos, dt, now, groundFilter, collisionFilter)
+    local f = rig.flight
+    local floorTrace = trace.line(pos, pos - Vector(0, 0, C.groundProbe + C.flightMaxRise), groundFilter)
+    local floorZ = floorTrace.Hit and not floorTrace.StartSolid and floorTrace.HitNormal.z >= C.maxSlope
+        and (not valid(floorTrace.Entity) or not floorTrace.Entity:isPlayer()) and floorTrace.HitPos.z or nil
+    local floorStand = floorZ and floorZ + C.standHeight - C.offset.z or nil
+    local desiredZ = math.min(playerPos.z + C.standHeight - C.offset.z, f.maxZ)
+    if f.aborting then desiredZ = floorStand or pos.z end
+    if floorStand then desiredZ = math.max(desiredZ, floorStand)
+    elseif desiredZ < pos.z then desiredZ = pos.z end
+    local newPos, blocked = pos, false
+    local z = math.approach(pos.z, desiredZ, C.flightVerticalSpeed*dt)
+    if math.abs(z - pos.z) > 0.001 then
+        local vertical = Vector(pos.x, pos.y, z)
+        if hullClear(pos, vertical, collisionFilter) then newPos = vertical else blocked = true end
+    end
+    local delta = horiz(target - newPos)
+    local ownerDist = horiz(newPos - playerPos):getLength()
+    if not f.aborting and delta:getLength() > C.positionStop
+        and (math.abs(desiredZ - newPos.z) < 8 or blocked) then
+        local length = math.min(C.flightHorizontalSpeed*dt, delta:getLength() - C.positionStop)
+        local nextPos = newPos + norm(delta)*length
+        local nextOwnerDist = horiz(nextPos - playerPos):getLength()
+        if nextOwnerDist >= math.min(ownerDist, C.keepAway) - 0.01
+            and hullClear(newPos, nextPos, collisionFilter) then
+            newPos = nextPos
+        else
+            blocked = true
+        end
+    end
+    local moved = (newPos - pos):getLength() > 0.001
+    if blocked and not moved then
+        f.blockedSince = f.blockedSince or now
+        if now - f.blockedSince >= 2 then f.aborting = true end
+    else
+        f.blockedSince = nil
+    end
+    -- Land only on a reachable surface at the owner's height (or while
+    -- aborting). With no ground below, hover instead of blindly descending.
+    local landed = floorStand and math.abs(newPos.z - floorStand) < 1
+        and (f.aborting or math.abs(playerPos.z - floorZ) <= C.maxStep)
+    return newPos, moved, landed, blocked
+end
+
 -- Fixed stance in the body frame: both feet rotate with the pelvis rather
 -- than lagging in world space. Both legs maintain a consistent stance during gliding.
 local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
@@ -388,23 +430,36 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
     local amount = clamp(rig.glideVelocity:getLength() / C.maxSpeed, 0, 1)
     rig.glidePhase = (rig.glidePhase or 0) + dt*(1.8 + amount*2)
     local sway = math.sin(rig.glidePhase)*C.glideSway*amount
+    -- Lean the pelvis and its legs into the actual direction of travel;
+    -- the physical Base remains level, and foot IK still follows the ground.
+    rig.legPitch = (rig.legPitch or 0) + (forward*C.legLean - (rig.legPitch or 0))*blend
+    rig.legRoll = (rig.legRoll or 0) + (-side*C.legLean - (rig.legRoll or 0))*blend
+    local crouch = 3*amount
+    if reset or not rig.sentLegPitch or math.abs(rig.legPitch - rig.sentLegPitch) > 0.05
+        or math.abs(rig.legRoll - rig.sentLegRoll) > 0.05
+        or math.abs(crouch - rig.sentLegCrouch) > 0.05 then
+        -- A slight crouch keeps the raised hip within foot reach on side lean.
+        body:setPos(b:localToWorld(C.offset - Vector(0, 0, crouch)))
+        body:setAngles(b:localToWorldAngles(Angle(rig.legPitch, 0, rig.legRoll)))
+        rig.sentLegPitch, rig.sentLegRoll, rig.sentLegCrouch = rig.legPitch, rig.legRoll, crouch
+    end
     -- Both feet stay near the ground. The small opposite fore/aft shifts
     -- animate the legs during skating without a walking or hopping cycle.
     rig.feetSettling = false
     local function slideFoot(leg, sign)
-        local p = body:localToWorld(Vector(C.kneeForward - forward*C.glideTrail + sway*sign,
+        -- Keep the skate targets in the level Base frame while the pelvis
+        -- leans above them, so leaning does not slide the feet excessively.
+        local p = b:localToWorld(C.offset + Vector(C.kneeForward - forward*C.glideTrail + sway*sign,
             sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
         local hipPos = leg.upper:getPos()
         local probeMoved = leg.lastProbePos and horiz(p - leg.lastProbePos):getLength() > 0.1
-        if reset or not leg.nextFloor or now + 0.0001 >= leg.nextFloor or probeMoved then
-            -- Start the downward trace above reachable foot surfaces, not
-            -- below a raised ledge that would make the trace start inside it.
-            -- floorAt starts 100 units above its argument.
+        if not rig.flight and (reset or not leg.nextFloor or now + 0.0001 >= leg.nextFloor or probeMoved) then
+            -- Start above reachable foot surfaces, including raised ledges.
             local sample = Vector(p.x, p.y, hipPos.z + C.thigh + C.shin + 2 - 100)
             leg.floorZ = floorAt(sample, groundFilter)
             leg.nextFloor, leg.lastProbePos = now + C.footProbeInterval, p
         end
-        local floorZ = leg.floorZ
+        local floorZ = not rig.flight and leg.floorZ or nil
         local goalZ = floorZ and floorZ + C.footGroundOffset or p.z
         if reset or not leg.footZ then
             leg.footZ = goalZ
@@ -559,7 +614,14 @@ local function updateTorso(b, aim, requested, realVelocity, now)
     rig.torsoPitch = math.approachAngle(rig.torsoPitch or 0, pitch, C.torsoTurnSpeed*dt)
     rig.torsoYaw = math.approachAngle(rig.torsoYaw or 0, yaw, C.torsoTurnSpeed*dt)
     rig.torsoRoll = math.approachAngle(rig.torsoRoll or 0, roll, C.torsoTurnSpeed*dt)
-    rig.torso:setAngles(b:localToWorldAngles(Angle(rig.torsoPitch, rig.torsoYaw, rig.torsoRoll)))
+    local sent = rig.sentTorso
+    if not sent or math.abs(math.angleDifference(rig.torsoPitch, sent.p)) > 0.03
+        or math.abs(math.angleDifference(rig.torsoYaw, sent.y)) > 0.03
+        or math.abs(math.angleDifference(rig.torsoRoll, sent.r)) > 0.03 then
+        sent = Angle(rig.torsoPitch, rig.torsoYaw, rig.torsoRoll)
+        rig.torso:setAngles(b:localToWorldAngles(sent))
+        rig.sentTorso = sent
+    end
 end
 
 local function updateArms(b, requested, aim, collisionFilter, blocked, now)
@@ -636,9 +698,12 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             return direction:dot(wanted:getForward()) > 0.9999
                 and arm.gunAngle:getForward():dot(gunWanted:getForward()) > 0.9999
         end
-        if requested or rig.armBlend > 0 or not rig.armRestReady then
+        local unchanged = requested and not switched and rig.armBlend >= 0.999 and rig.armSettled
+            and rig.armPoseAim and (localAim - rig.armPoseAim):getLength() < 0.25
+        if not unchanged and (requested or rig.armBlend > 0 or not rig.armRestReady) then
             local leftSettled = aimGun(rig.gunLeft, rig.armLeft, 1)
             local rightSettled = aimGun(rig.gunRight, rig.armRight, -1)
+            rig.armSettled, rig.armPoseAim = requested and leftSettled and rightSettled, localAim
             rig.armRestReady = not requested and rig.armBlend <= 0 and leftSettled and rightSettled
         end
         rig.nextArmPose = now + ((requested or rig.armBlend > 0 or not rig.armRestReady)
@@ -754,7 +819,7 @@ local function update()
     if (wire.ports.EditMode or 0) ~= 0 then
         -- Keep the existing skeleton and pose; never follow, teleport, turn,
         -- animate, wake a held prop or fire while editing.
-        rig.editing, rig.placed, rig.speed = true, false, 0
+        rig.editing, rig.placed, rig.speed, rig.flight = true, false, 0, nil
         rig.sampleTime, rig.lastProgress, rig.previousPos = now, now, nil
         rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
         rig.stillAnchor, rig.stillSince, rig.stillWoken = nil, nil, false
@@ -776,7 +841,7 @@ local function update()
     end
     setNormal("Editing", 0)
     if not valid(ply) or not ply:isAlive() or b:isPlayerHolding() then
-        rig.placed, rig.armBlend, rig.speed = false, 0, 0
+        rig.placed, rig.armBlend, rig.speed, rig.flight = false, 0, 0, nil
         rig.sampleTime, rig.lastProgress, rig.previousPos = now, now, nil
         rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
         rig.unplacedSince, rig.netProgress, rig.moveDir = nil, 0, nil
@@ -858,7 +923,7 @@ local function update()
             pos = dest
             yaw = eyeYaw - C.forwardYawOffset
             moveBase(pos, yaw)
-            rig.placed, rig.speed, rig.following, rig.evading = true, 0, false, false
+            rig.placed, rig.speed, rig.following, rig.evading, rig.flight = true, 0, false, false, nil
             rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
             rig.lastProgress, rig.unplacedSince, rig.moveDir = now, nil, nil
             rig.nextTeleport = now + C.teleportRetry
@@ -903,7 +968,7 @@ local function update()
 
     local home = flankPoint(playerPos, forward, right, rig.side)
     -- If the intended flank is inside a wall, change sides before reaching it.
-    if grounded and rig.nearOwner and not rig.evading and not rig.switch and not teleported
+    if grounded and not rig.flight and rig.nearOwner and not rig.evading and not rig.switch and not teleported
         and now >= (rig.nextFlankProbe or 0) then
         rig.nextFlankProbe = now + 0.5
         local stand = standingAt(home.x, home.y, playerPos.z + 100, groundFilter)
@@ -921,7 +986,7 @@ local function update()
     end
     -- Only change sides once the mech has settled near its flank. Each switch
     -- has two waypoints around the player, not a line through their body.
-    if grounded and rig.nearOwner and not rig.evading and not rig.switch and not teleported
+    if grounded and not rig.flight and rig.nearOwner and not rig.evading and not rig.switch and not teleported
         and now >= rig.nextSideSwitch and horiz(home - pos):getLength() < C.positionResume then
         if startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter) then
             rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
@@ -958,6 +1023,30 @@ local function update()
     setVector("TargetPos", target)
     local goalDelta = horiz(target - pos)
     local goalDistance = goalDelta:getLength()
+    -- Use normal ground navigation first. If a nearby owner is on another
+    -- level and we cannot make horizontal progress, try a bounded flight.
+    -- Descending to a lower owner uses the same swept-hull checks.
+    local separatedLevel = not rig.flight and grounded and groundZ and not teleported
+        and distance < C.flightRadius and math.abs(playerPos.z - groundZ) > C.flightStartHeight
+        and now >= (rig.nextFlight or 0)
+    if separatedLevel then
+        rig.flightLevelSince = rig.flightLevelSince or now
+        local homeDistance = horiz(home - pos):getLength()
+        if not rig.flightWaitGoal or horiz(home - rig.flightWaitGoal):getLength() > 80 then
+            rig.flightWaitGoal, rig.flightBestDistance, rig.flightWaitSince = home, homeDistance, now
+        elseif rig.flightBestDistance - homeDistance > 25 then
+            rig.flightBestDistance, rig.flightWaitSince = homeDistance, now
+        end
+        if now - rig.flightWaitSince >= 1.2 or now - rig.flightLevelSince >= 4 then
+            rig.flight = {maxZ = pos.z + C.flightMaxRise}
+            rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
+            rig.speed, rig.lastProgress, rig.unplacedSince = 0, now, nil
+            rig.flightWaitGoal, rig.flightWaitSince, rig.flightLevelSince = nil, nil, nil
+        end
+    else
+        rig.flightWaitGoal, rig.flightWaitSince, rig.flightLevelSince = nil, nil, nil
+    end
+    if rig.flight then grounded, rig.unplacedSince = false, nil end
     -- A destination may be occupied for a long time. Do not latch recovery
     -- forever if the local path has opened again while looking for a teleport.
     if rig.recoverRequested and not tooFar and grounded and rig.recoverSince
@@ -978,7 +1067,7 @@ local function update()
     -- if the base still does not move, use the existing collision-checked
     -- recovery search. Never wake or teleport a held Base or an idle mech.
     local needsMotion = rig.evading or rig.switch or goalDistance > C.positionResume or not grounded
-    if not needsMotion or teleported then
+    if not needsMotion or teleported or rig.flight then
         rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
     elseif not rig.stillAnchor or horiz(pos - rig.stillAnchor):getLength() >= C.stillDistance then
         rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
@@ -1000,7 +1089,18 @@ local function update()
     -- completion test or the watchdog mistakes a normal stop for a deadlock.
     if not rig.evading and not rig.switch and goalDistance <= C.positionStop + 0.5 then rig.following = false end
     local travel, moving = Vector(0, 0, 0), false
-    if rig.following and grounded and not teleported and not rig.recoverRequested
+    if rig.flight and not teleported then
+        local nextPos, didMove, landed, blocked = flightStep(pos, target, playerPos, dt, now, groundFilter, collisionFilter)
+        travel, pos, moving = nextPos - pos, nextPos, didMove
+        rig.flight.blocked = blocked
+        rig.speed, rig.moveDir, rig.nextNavProbe = 0, nil, nil
+        if landed then
+            rig.flight, rig.nextFlight, rig.unplacedSince = nil, now + 3, nil
+            rig.nextGroundSample, rig.lastProgress = nil, now
+            rig.left.nextFloor, rig.right.nextFloor = nil, nil
+            grounded, resetFeet = true, true
+        end
+    elseif rig.following and grounded and not teleported and not rig.recoverRequested
         and distance <= C.teleportDistance and goalDistance > 0.01 then
         local dir = norm(goalDelta)
         local function respectsOwner(point)
@@ -1121,7 +1221,9 @@ local function update()
     setNormal("Active", 1)
     setNormal("Grounded", grounded and 1 or 0)
     setNormal("Moving", moving and 1 or 0)
-    if (distance > C.teleportDistance or rig.recoverRequested) and not teleported then
+    if rig.flight then
+        setStatus(rig.flight.aborting and "Flight blocked; attempting descent" or "Flying toward owner")
+    elseif (distance > C.teleportDistance or rig.recoverRequested) and not teleported then
         setStatus("Searching for a safe recovery location")
     elseif not rig.placed then
         setStatus("Cannot place Base above ground; check obstacles")
@@ -1139,7 +1241,7 @@ end
 stopOutputs()
 clearBoneOutputs()
 setStatus("Connect a physics prop to Base")
-timer.create("mech_update", 0.025, 0, function()
+timer.create("mech_update", 0.04, 0, function()
     local now = timer.curtime()
     if now < nextUpdateAttempt then return end
     local ok, err = pcall(update)
@@ -1155,14 +1257,8 @@ timer.create("mech_update", 0.025, 0, function()
         pcall(stopOutputs)
         local message = "Controller error [" .. updateStage .. "]: " .. errorText(err)
         pcall(setStatus, message)
-        if now - lastErrorPrint >= 5 then
-            lastErrorPrint = now
-            lastPrinted, lastStatusPrint = message, now
-            pcall(print, "[Mech] " .. message .. " (retrying)")
-        end
     else
         nextUpdateAttempt = 0
     end
-    pcall(reportStatus)
 end)
 hook.add("removed", "mech_cleanup", function() cleanup() pcall(stopOutputs) end)

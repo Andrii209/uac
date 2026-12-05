@@ -44,7 +44,7 @@ local C = {
     thigh = 60, shin = 50, footGroundOffset = 10,
     hipForward = 0, hipHeight = 8, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
-    armLength = 52, armReach = 86, armRestPitch = 25, armAimDown = 18,
+    armLength = 52, armReach = 100, armRestPitch = 25, armShoulderLiftForward = 14,
     torsoOffset = Vector(0, 0, 30),
     torsoPitchUp = 25, torsoPitchDown = 30, torsoYawLimit = 75, torsoTurnSpeed = 220,
     sideDistance = 300, sideBack = 65,
@@ -637,23 +637,33 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
         -- arms coherently instead of the world-space filter fighting the base.
         local torso = rig.torso
         local localAim = torso:worldToLocal(aim)
+        local aimDelta = aim - torso:getPos()
+        local targetLift = aimDelta:getLength() > 1 and clamp(-aimDelta:getAngle().p / 75, 0, 1) or 0
+        rig.shoulderLift = math.approach(rig.shoulderLift or 0, targetLift, 3*poseDt)
+        local lift = rig.shoulderLift
         local function aimGun(h, arm, sign)
-            local shoulder = Vector(6*rig.armBlend, sign*(55 + 2*rig.armBlend), 20 + 6*rig.armBlend)
+            -- Move raised shoulders slightly forward to compensate for torso
+            -- tilt, so skyward arms do not end up behind the body.
+            local shoulder = Vector((6 + C.armShoulderLiftForward*lift)*rig.armBlend,
+                sign*(55 + 2*rig.armBlend), 20 + 6*rig.armBlend)
             local down = Vector(0, 0, -1)
             local rest = Angle(C.armRestPitch, 0, 0)
             local restSpan = (down + rest:getForward())*C.armLength
             local targetSpan = localAim - shoulder
             if targetSpan:getLength() < 1 then targetSpan = restSpan end
-            local targetAngle = targetSpan:getAngle()
-            -- Keep the hands below the shoulder line relative to the torso.
-            -- The guns still point independently at the actual aim point.
-            local handPitch = clamp(targetAngle.p + C.armAimDown, -10, 30)
-            local handYaw = clamp(math.angleDifference(targetAngle.y, 0), -55, 55)
-            local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), Angle(handPitch, handYaw, 0))
+            -- Point the shoulder-to-hand axis at the same target as the gun,
+            -- including steep vertical and side aims, instead of clamping the
+            -- hand down while only rotating the barrel.
+            local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), targetSpan:getAngle())
             if switched and requested and valid(arm.shoulder) then
                 local current = torso:worldToLocal(h:getPos()) - torso:worldToLocal(arm.shoulder:getPos())
                 if current:getLength() > 1 then arm.poseAngle = current:getAngle() end
                 arm.gunAngle = torso:worldToLocalAngles(h:getAngles())
+            elseif requested and arm.worldDirection then
+                -- Account for torso rotation since the last pose before
+                -- smoothing. Translations do not affect this direction.
+                local current = torso:worldToLocal(torso:getPos() + arm.worldDirection)
+                if current:getLength() > 0.5 then arm.poseAngle = current:getAngle() end
             end
             local alpha = clamp(poseDt*8, 0, 1)
             local function smoothAngle(current, target)
@@ -685,11 +695,13 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             local elbow = shoulder + direction*(distance*0.5)
                 + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
             local hand = shoulder + direction*distance
-            arm.shoulder:setPos(torso:localToWorld(shoulder))
+            local shoulderWorld, handWorld = torso:localToWorld(shoulder), torso:localToWorld(hand)
+            arm.worldDirection = requested and norm(handWorld - shoulderWorld) or nil
+            arm.shoulder:setPos(shoulderWorld)
             arm.shoulder:setAngles(torso:localToWorldAngles((elbow - shoulder):getAngle()))
             arm.elbow:setPos(torso:localToWorld(elbow))
             arm.elbow:setAngles(torso:localToWorldAngles((hand - elbow):getAngle()))
-            h:setPos(torso:localToWorld(hand))
+            h:setPos(handWorld)
             local gunDelta = localAim - hand
             local gunTarget = gunDelta:getLength() > 1 and gunDelta:getAngle() or rest
             local gunWanted = math.lerpAngle(rig.armBlend, rest, gunTarget)
@@ -698,12 +710,19 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             return direction:dot(wanted:getForward()) > 0.9999
                 and arm.gunAngle:getForward():dot(gunWanted:getForward()) > 0.9999
         end
+        local torsoWorld = torso:getAngles()
+        local lastTorso = rig.armPoseTorso
         local unchanged = requested and not switched and rig.armBlend >= 0.999 and rig.armSettled
-            and rig.armPoseAim and (localAim - rig.armPoseAim):getLength() < 0.25
+            and rig.armPoseAim and lastTorso and math.abs(lift - rig.armPoseLift) < 0.005
+            and math.abs(math.angleDifference(torsoWorld.p, lastTorso.p)) < 0.1
+            and math.abs(math.angleDifference(torsoWorld.y, lastTorso.y)) < 0.1
+            and math.abs(math.angleDifference(torsoWorld.r, lastTorso.r)) < 0.1
+            and (localAim - rig.armPoseAim):getLength() < 0.25
         if not unchanged and (requested or rig.armBlend > 0 or not rig.armRestReady) then
             local leftSettled = aimGun(rig.gunLeft, rig.armLeft, 1)
             local rightSettled = aimGun(rig.gunRight, rig.armRight, -1)
-            rig.armSettled, rig.armPoseAim = requested and leftSettled and rightSettled, localAim
+            rig.armSettled, rig.armPoseAim, rig.armPoseLift, rig.armPoseTorso =
+                requested and leftSettled and rightSettled, localAim, lift, torsoWorld
             rig.armRestReady = not requested and rig.armBlend <= 0 and leftSettled and rightSettled
         end
         rig.nextArmPose = now + ((requested or rig.armBlend > 0 or not rig.armRestReady)
@@ -714,9 +733,15 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
         math.abs(math.angleDifference(delta:getAngle().y, rig.torso:getAngles().y)) < 12
     local ready = requested and rig.armBlend >= 0.999 and aligned
     local function gunReady(h, arm)
-        if not ready or (aim - arm.shoulder:getPos()):getLength() <= C.armReach + 5 then return false end
-        local direction = norm(aim - h:getPos())
-        return not direction:isZero() and h:getAngles():getForward():dot(direction) > 0.985
+        if not ready then return false end
+        local shoulder, hand = arm.shoulder:getPos(), h:getPos()
+        local shoulderAim = aim - shoulder
+        if shoulderAim:getLength() <= C.armReach + 5 then return false end
+        local armDirection = norm(hand - shoulder)
+        local gunDirection = norm(aim - hand)
+        return not armDirection:isZero() and not gunDirection:isZero()
+            and armDirection:dot(norm(shoulderAim)) > 0.985
+            and h:getAngles():getForward():dot(gunDirection) > 0.985
     end
     -- Arms update at a reduced rate. Do not fire between updates if the body
     -- has already turned away from the barrel's last computed direction.

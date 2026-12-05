@@ -31,9 +31,9 @@ https://wiki.facepunch.com/gmod/Default_Effects
    Для X разрешите владельцу клиентское permission input.
 5. Pelvis, LHip, LThigh, LFoot, RHip, RThigh, RFoot и GunLeft/GunRight -
    НЕОБЯЗАТЕЛЬНЫЕ ENTITY-входы для ваших пропов, как в E2. Настраивайте их при
-   выключенном мехе. На ногах кубики показывают суставы, на руках тонкие
-   сегменты обозначают сами кости, а не физические соединения. HideBones=1
-   скрывает эти визуальные кости, но оставляет шарниры и анимации.
+   выключенном мехе. На руках и ногах видны только отдельные маркеры
+   суставов без соединений между ними. HideBones=1 скрывает эти маркеры,
+   но оставляет шарниры и анимации.
    Оси и размеры моделей могут потребовать настройки offset и размеров ниже. Все детали
    должны быть разными, принадлежащими вам и без мешающих физических связей.
    BonePelvis, BoneLHip, BoneLKnee, BoneLFoot, BoneRHip, BoneRKnee, BoneRFoot,
@@ -58,7 +58,7 @@ local C = {
     thigh = 60, shin = 50, footGroundOffset = 10,
     hipForward = 0, hipHeight = 0, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
-    armLength = 36, armWidth = 7,
+    armLength = 52, armReach = 90,
     sideDistance = 300, sideBack = 65,
     positionStop = 28, positionResume = 48, keepAway = 185,
     sideSwitchMin = 11, sideSwitchMax = 16, sideSwitchRetry = 3,
@@ -69,7 +69,8 @@ local C = {
     recoveryDelay = 6, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
     glideTrail = 4,
-    glideSmooth = 6, footFloorAdjust = 3,
+    glideSmooth = 6, footFloorAdjust = 3, legPoseInterval = 0.1, armPoseInterval = 0.1,
+    filterInterval = 0.75, stillTimeout = 3, stillDistance = 10,
     boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
     armRaiseTime = 0.45, aimRange = 16000, muzzleOwnerSafety = true,
@@ -186,6 +187,7 @@ local function makeHolo(pos, ang, parent)
     local h = hologram.create(pos, ang, "models/hunter/blocks/cube025x025x025.mdl", Vector(0, 0, 0))
     if not valid(h) then error("Could not create hologram") end
     rig.holos[#rig.holos + 1] = h
+    rig.holoLookup[h] = true
     if parent then h:setParent(parent) end
     -- Spread creation across ticks to avoid a large one-frame CPU spike.
     if rig.building then coroutine.yield() end
@@ -232,8 +234,7 @@ local function collectInputs()
     return p
 end
 
--- Keep the internal E2-style joints. Leg joints have small markers; arm
--- joints have visible bone segments, not physical constraints or connectors.
+-- Show only individual joint markers; no limb segments or connectors.
 local function marker(parent)
     local h = makeHolo(parent:getPos(), parent:getAngles(), parent)
     local size = Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize)
@@ -249,7 +250,7 @@ local function showMarkers()
     end
 end
 local function requiredHolos()
-    return 28 -- 15 invisible joints + 9 markers + 4 visible arm bones
+    return 28 -- 15 invisible joints + 13 independent joint markers
 end
 local function setup(p)
     local b = p.Base
@@ -275,16 +276,8 @@ local function setup(p)
     local function arm(side)
         local shoulder = joint(b, b:localToWorld(Vector(0, side*55, 50)), b:getAngles())
         local elbow = joint(b, b:localToWorld(Vector(5, side*61, 20)), b:getAngles())
-        -- Visible bone segments are the arm itself, not extra connector props.
-        -- Their parents are the two animated joints; +X is the bone axis.
-        local function segment(parent)
-            local h = makeHolo(parent:localToWorld(Vector(C.armLength/2, 0, 0)), parent:getAngles(), parent)
-            local size = Vector(C.armLength - 1, C.armWidth, C.armWidth)
-            h:setSize(size)
-            rig.markers[#rig.markers + 1] = {h = h, size = size}
-        end
-        segment(shoulder)
-        segment(elbow)
+        marker(shoulder)
+        marker(elbow)
         return {shoulder = shoulder, elbow = elbow}
     end
     rig.armLeft, rig.armRight = arm(1), arm(-1)
@@ -301,21 +294,27 @@ end
 local function buildFilter(includeOwner)
     local list, seen = {}, {}
     local function add(e, depth)
-        if not valid(e) or seen[e] or (not includeOwner and e:isPlayer()) then return end
-        seen[e] = true
-        list[#list + 1] = e
+        if not valid(e) or (not includeOwner and e:isPlayer()) then return end
+        local prior = seen[e]
+        if prior and prior >= depth then return end
+        seen[e] = depth
+        -- Starfall holograms are SOLID_NONE. Traverse their children to find
+        -- attached props, but do not send 28 non-solid entities to every trace.
+        if not prior and not rig.holoLookup[e] then list[#list + 1] = e end
         if depth > 0 then
             for _, child in ipairs(e:getChildren()) do add(child, depth - 1) end
         end
     end
     add(chip(), 0)
+    -- The full skeleton is parented beneath Base, at most a few levels deep.
+    -- A single traversal also finds props parented to the exported bones.
+    add(rig.parts.Base, 12)
     for _, e in pairs(rig.parts) do add(e, 4) end
     -- Weld-connected props are part of the contraption, not terrain.
     -- Do not filter the world, or the owner in the weapon safety trace.
     for _, e in ipairs(rig.welded or {}) do
         if valid(e) and e:getClass() ~= "worldspawn" and e ~= owner() then add(e, 2) end
     end
-    for _, e in ipairs(rig.holos) do add(e, 0) end
     if includeOwner then add(owner(), 0) end
     return list
 end
@@ -381,10 +380,8 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     local localVel = b:worldToLocal(b:getPos() + rig.glideVelocity) - b:worldToLocal(b:getPos())
     local forward = clamp(localVel.x / C.maxSpeed, -1, 1)
     local side = clamp(localVel.y / C.maxSpeed, -1, 1)
-    -- The entire rig shares the base orientation. Rotating only the pelvis
-    -- made everything below it visibly twist while the upper body stayed still.
-    body:setPos(b:localToWorld(C.offset))
-    body:setAngles(b:getAngles())
+    -- body is parented rigidly to Base at setup; it follows without
+    -- redundant setPos/setAngles calls each tick.
     local function slideFoot(leg, sign)
         local p = body:localToWorld(Vector(C.kneeForward - forward*C.glideTrail,
             sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
@@ -462,52 +459,57 @@ local function teleportCandidate(ply, current, recovering, groundFilter, collisi
     return nil
 end
 
-local function updateArms(b, ply, dt, groundFilter, collisionFilter, blocked)
-    local requested = (keyDown and timer.curtime() - keyTime < 0.35) or wire.ports.FireCommand ~= 0
+local function updateArms(b, ply, groundFilter, collisionFilter, blocked, now)
+    local requested = (keyDown and now - keyTime < 0.35) or wire.ports.FireCommand ~= 0
     if blocked then requested = false end
-    rig.armBlend = math.approach(rig.armBlend, requested and 1 or 0, dt / C.armRaiseTime)
-    local eye = ply:getEyeAngles()
-    local start = ply:getEyePos()
-    local aimTrace = trace.line(start, start + eye:getForward()*C.aimRange, groundFilter)
-    local aim = aimTrace.HitPos
-    wire.ports.AimPos = aim
-    local function aimGun(h, arm, sign)
-        local recoil = requested and rig.armBlend > 0.99 and (0.5 + 0.5*math.sin(timer.curtime()*18))*2 or 0
-        local shoulderLocal = Vector(0, sign*55, 50)
-        local restHand = Vector(8, sign*67, -5)
-        local aimedHand = Vector(62 - recoil, sign*67, 48)
-        local shoulder = b:localToWorld(shoulderLocal)
-        local hand = b:localToWorld(math.lerpVector(rig.armBlend, restHand, aimedHand))
-        local span = hand - shoulder
-        local distance = math.min(span:getLength(), 2*C.armLength - 0.01)
-        local direction = norm(span)
-        hand = shoulder + direction*distance
-        -- Fixed-length two-bone arm: elbow lies on the bend plane, not at
-        -- an arbitrary triangular offset. It bends forward when hanging and
-        -- downwards while raised; segment lengths remain constant.
-        local down = b:localToWorld(Vector(0, 0, -1)) - b:getPos()
-        local bend = norm(down - direction*down:dot(direction))
-        if bend:isZero() then
-            local forward = b:localToWorld(Vector(1, 0, 0)) - b:getPos()
-            bend = norm(forward - direction*forward:dot(direction))
+    local switched = requested ~= rig.armRequested
+    local doPose = not rig.nextArmPose or now >= rig.nextArmPose or switched or blocked
+    if doPose then
+        local poseDt = clamp(now - (rig.lastArmPose or (now - 0.05)), 0, switched and 0.05 or 0.2)
+        rig.lastArmPose, rig.armRequested = now, requested
+        rig.armBlend = math.approach(rig.armBlend, requested and 1 or 0, poseDt / C.armRaiseTime)
+        rig.nextArmPose = now + ((requested or rig.armBlend > 0) and C.armPoseInterval or 0.2)
+        local eye, start = ply:getEyeAngles(), ply:getEyePos()
+        local aimTrace = trace.line(start, start + eye:getForward()*C.aimRange, groundFilter)
+        local aim = aimTrace.HitPos
+        rig.aim = aim
+        wire.ports.AimPos = aim
+        local function aimGun(h, arm, sign)
+            local shoulder = b:localToWorld(Vector(0, sign*55, 50))
+            local restEnd = b:localToWorld(Vector(8, sign*67, -35))
+            local restDirection = restEnd - shoulder
+            local aimDirection = aim - shoulder
+            if aimDirection:getLength() < 1 then aimDirection = restDirection end
+            -- Interpolate direction rather than hand position: looking straight
+            -- up cannot fold the hands through the shoulder during the raise.
+            local poseAngle = math.lerpAngle(rig.armBlend, restDirection:getAngle(), aimDirection:getAngle())
+            local direction = poseAngle:getForward()
+            local distance = math.min(C.armReach, 2*C.armLength - 0.01)
+            local hand = shoulder + direction*distance
+            local bend = poseAngle:getRight() * -sign
+            local elbow = shoulder + direction*(distance*0.5)
+                + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
+            arm.shoulder:setPos(shoulder)
+            arm.shoulder:setAngles((elbow - shoulder):getAngle())
+            arm.elbow:setPos(elbow)
+            arm.elbow:setAngles((hand - elbow):getAngle())
+            h:setPos(hand)
+            local rest = b:localToWorldAngles(Angle(55, 0, 0))
+            local gunDirection = aim - hand
+            local target = gunDirection:getLength() > 1 and gunDirection:getAngle() or rest
+            -- Gun bones point along +X toward AimPos. Models with a different
+            -- forward axis must be reoriented before parenting to the bone.
+            h:setAngles(math.lerpAngle(rig.armBlend, rest, target))
         end
-        local elbow = shoulder + direction*(distance*0.5)
-            + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
-        arm.shoulder:setPos(shoulder)
-        arm.shoulder:setAngles((elbow - shoulder):getAngle())
-        arm.elbow:setPos(elbow)
-        arm.elbow:setAngles((hand - elbow):getAngle())
-        h:setPos(hand)
-        local rest = b:localToWorldAngles(Angle(55, 0, 0))
-        local aimDir = aim - hand
-        local target = aimDir:getLength() > 1 and aimDir:getAngle() or rest
-        h:setAngles(math.lerpAngle(rig.armBlend, rest, target))
+        if requested or rig.armBlend > 0 or not rig.armRestReady then
+            aimGun(rig.gunLeft, rig.armLeft, 1)
+            aimGun(rig.gunRight, rig.armRight, -1)
+            rig.armRestReady = not requested and rig.armBlend <= 0
+        end
     end
-    aimGun(rig.gunLeft, rig.armLeft, 1)
-    aimGun(rig.gunRight, rig.armRight, -1)
-    local ready = requested and rig.armBlend >= 0.999
-    local fl = ready and safeFireFrom(rig.gunLeft, aim, collisionFilter)
-    local fr = ready and safeFireFrom(rig.gunRight, aim, collisionFilter)
+    local ready = requested and rig.armBlend >= 0.999 and rig.aim ~= nil
+    local fl = ready and safeFireFrom(rig.gunLeft, rig.aim, collisionFilter)
+    local fr = ready and safeFireFrom(rig.gunRight, rig.aim, collisionFilter)
     wire.ports.Aimed = ready and 1 or 0
     wire.ports.FireLeft = fl and 1 or 0
     wire.ports.FireRight = fr and 1 or 0
@@ -580,7 +582,7 @@ local function update()
         local halfX = math.max(math.abs(mins.x), math.abs(maxs.x))
         local halfY = math.max(math.abs(mins.y), math.abs(maxs.y))
         local radius = math.max(8, math.sqrt(halfX*halfX + halfY*halfY))
-        rig = {parts = p, holos = {}, markers = {}, saved = {}, building = true, sampleTime = now,
+        rig = {parts = p, holos = {}, holoLookup = {}, markers = {}, saved = {}, building = true, sampleTime = now,
             baseWasFrozen = b:isFrozen(), baseManaged = true, armBlend = 0, speed = 0,
             glideVelocity = Vector(0, 0, 0), side = nil,
             teleportIndex = 0, following = false, placed = false,
@@ -631,6 +633,7 @@ local function update()
         rig.sampleTime, rig.lastProgress, rig.previousPos = now, now, nil
         rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
         rig.unplacedSince, rig.netProgress, rig.moveDir = nil, 0, nil
+        rig.stillAnchor, rig.stillSince, rig.stillWoken = nil, nil, false
         stopOutputs()
         setStatus("Waiting: owner dead or Base held")
         return
@@ -647,7 +650,20 @@ local function update()
         rig.welded = b:getAllConstrained({Weld = true})
         rig.nextWeldScan = now + 1
     end
-    local groundFilter, collisionFilter = buildFilter(true), buildFilter(false)
+    -- Child/constraint discovery is expensive. Rebuild periodically, but
+    -- prune removed entities every tick before using the arrays in a trace.
+    if not rig.filterUntil or now >= rig.filterUntil then
+        rig.groundFilter, rig.collisionFilter = buildFilter(true), buildFilter(false)
+        rig.filterUntil = now + C.filterInterval
+    end
+    local groundFilter, collisionFilter = rig.groundFilter, rig.collisionFilter
+    local function prune(filter)
+        for i = #filter, 1, -1 do
+            if not valid(filter[i]) then table.remove(filter, i) end
+        end
+    end
+    prune(groundFilter)
+    prune(collisionFilter)
     showMarkers()
     updateStage = "navigation"
     local pos, yaw = b:getPos(), b:getAngles().y
@@ -799,6 +815,29 @@ local function update()
             and hullClear(pos, candidate, collisionFilter) then
             rig.recoverRequested, rig.recoverSince = false, nil
             rig.lastProgress, rig.progressGoal, rig.netProgress = now, nil, 0
+            rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
+        end
+    end
+    -- Independent stillness watchdog: do not rely on the path planner's
+    -- 'moving' flag or its moving goal. Wake the frozen physics object first;
+    -- if the base still does not move, use the existing collision-checked
+    -- recovery search. Never wake or teleport a held Base or an idle mech.
+    local needsMotion = rig.evading or rig.switch or goalDistance > C.positionResume or not grounded
+    if not needsMotion or teleported then
+        rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
+    elseif not rig.stillAnchor or horiz(pos - rig.stillAnchor):getLength() >= C.stillDistance then
+        rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
+    elseif not rig.recoverRequested and not tooFar then
+        local stillFor = now - (rig.stillSince or now)
+        if stillFor >= C.stillTimeout and not rig.stillWoken then
+            -- setFrozen(true) calls EnableMotion(false) AND Wake in Starfall.
+            -- It never unfreezes the prop or bypasses the collision checks.
+            b:setFrozen(true)
+            b:getPhysicsObject():setVelocity(Vector(0, 0, 0))
+            rig.stillWoken, rig.avoidDir, rig.avoidUntil, rig.moveDir = true, nil, 0, nil
+            rig.following, rig.lastProgress = true, now
+        elseif stillFor >= C.stillTimeout*2 then
+            rig.recoverRequested = true
         end
     end
     if rig.evading or rig.switch or goalDistance > C.positionResume then rig.following = true end
@@ -841,7 +880,7 @@ local function update()
         -- Validate the smoothed direction as well as the original probe.
         if not dir:isZero() then
             local blended = norm(math.lerpVector(clamp(dt*C.directionSmooth, 0, 1), rig.moveDir or dir, dir))
-            if not blended:isZero() and clearDirection(blended) then dir = blended end
+            if not blended:isZero() and (blended:dot(dir) > 0.999 or clearDirection(blended)) then dir = blended end
             rig.moveDir = dir
         else
             rig.moveDir = nil
@@ -893,13 +932,23 @@ local function update()
     if rig.nearOwner then faceYaw = eyeYaw
     elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y end
     if faceYaw then yaw = math.approachAngle(yaw, faceYaw - C.forwardYawOffset, C.turnSpeed*dt) end
-    if moving or faceYaw then moveBase(pos, yaw) end
+    if moving or (faceYaw and math.abs(math.angleDifference(yaw, b:getAngles().y)) > 0.01) then
+        moveBase(pos, yaw)
+    end
     updateStage = "leg pose"
     local body = rig.body
-    updateGlide(b, body, dt, dt > 0 and travel*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
+    local actualPos, actualYaw = b:getPos(), b:getAngles().y
+    local poseChanged = not rig.legPosePos or (actualPos - rig.legPosePos):getLength() > 0.5
+        or math.abs(math.angleDifference(actualYaw, rig.legPoseYaw)) > 0.5
+        or rig.glideVelocity:getLength() > 0.5
+    if resetFeet or not rig.lastLegPose or (poseChanged and now >= rig.lastLegPose + C.legPoseInterval) then
+        local legDt = clamp(now - (rig.lastLegPose or (now - dt)), 0, 0.2)
+        updateGlide(b, body, legDt, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
+        rig.lastLegPose, rig.legPosePos, rig.legPoseYaw = now, actualPos, actualYaw
+    end
     if not teleported then glideEffects(now, grounded, realDelta, dt, groundFilter) end
     updateStage = "arms and fire"
-    updateArms(b, ply, dt, groundFilter, collisionFilter, teleported)
+    updateArms(b, ply, groundFilter, collisionFilter, teleported, now)
     wire.ports.Active = 1
     wire.ports.Grounded = grounded and 1 or 0
     wire.ports.Moving = moving and 1 or 0
@@ -909,6 +958,8 @@ local function update()
         setStatus("Cannot place Base above ground; check obstacles")
     elseif not grounded then
         setStatus("No suitable ground below Base")
+    elseif rig.stillWoken and needsMotion and not moving then
+        setStatus("No motion; attempting recovery")
     elseif rig.following and not moving then
         setStatus("Path to flank is blocked")
     else

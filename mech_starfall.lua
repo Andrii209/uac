@@ -1,6 +1,7 @@
 --@name ACVD autonomous mech - experimental Starfall base
 --@author E2 original: Naki; autonomous Starfall adaptation
 --@shared
+--@owneronly
 
 --[[
 Save a dupe first. https://thegrb93.github.io/StarfallEx/

@@ -178,11 +178,12 @@ local function cleanup()
 end
 
 local function makeHolo(pos, ang, parent)
-    local h = hologram.create(pos, ang, "models/hunter/blocks/cube025x025x025.mdl", Vector(0, 0, 0))
+    local h = hologram.create(pos, ang, "models/hunter/blocks/cube025x025x025.mdl", Vector(1, 1, 1))
     if not valid(h) then error("Could not create hologram") end
     rig.holos[#rig.holos + 1] = h
     rig.holoLookup[h] = true
-    -- Keep the bone networked for its children; hide only the hologram model.
+    -- Avoid a singular scale matrix on parents; hide the model, not its children.
+    h:setRenderGroup(RENDERGROUP.TRANSLUCENT)
     h:setColor4Part(255, 255, 255, 0)
     if parent then h:setParent(parent) end
     if rig.building then coroutine.yield() end

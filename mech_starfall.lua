@@ -21,7 +21,8 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
 4. Hold X to raise the guns and aim at the owner's crosshair. Client input
    permission is required. FireCommand=1 is a Wire alternative. Connect Fire,
    FireLeft and/or FireRight to external weapons; the chip creates no bullets.
-   The owner-safety trace is approximate and does not guarantee safety.
+   The aim trace ignores props and vehicles, but still hits the map and actors.
+   The separate owner-safety trace is approximate and does not guarantee safety.
 5. Pelvis, Torso, LHip, RHip, LThigh, RThigh, LFoot, RFoot, GunLeft and
    GunRight are optional ENTITY inputs for separate props. Configure while
    disabled. Their original parents are restored on shutdown, without original
@@ -39,21 +40,21 @@ local C = {
     height = 100, standHeight = (100 + 4) * 1.1,
     legWidth = 45, stanceWidth = 70, kneeForward = 15,
     thigh = 60, shin = 50, footGroundOffset = 10,
-    hipForward = 0, hipHeight = 0, hipSide = 0,
+    hipForward = 0, hipHeight = 8, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
     armLength = 52, armReach = 86, armRestPitch = 25, armAimDown = 18,
     torsoOffset = Vector(0, 0, 30),
-    torsoPitchLimit = 65, torsoYawLimit = 75, torsoTurnSpeed = 150,
+    torsoPitchUp = 25, torsoPitchDown = 30, torsoYawLimit = 75, torsoTurnSpeed = 220,
     sideDistance = 300, sideBack = 65,
     positionStop = 28, positionResume = 48, keepAway = 185,
     sideSwitchMin = 11, sideSwitchMax = 16, sideSwitchRetry = 3,
     formationTurnSpeed = 55, formationStableDelay = 2.5, nearEnter = 500, nearExit = 700,
-    maxSpeed = 250, acceleration = 520, deceleration = 500, directionSmooth = 7,
-    turnSpeed = 140, forwardYawOffset = 0, -- change if model forward is not +X
+    maxSpeed = 250, acceleration = 170, deceleration = 500, directionSmooth = 7,
+    turnSpeed = 240, forwardYawOffset = 0, -- change if model forward is not +X
     avoidProbe = 90, avoidLock = 0.7, navInterval = 0.12, sideSwitchBlocked = 3,
     recoveryDelay = 6, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
-    glideTrail = 4, glideSway = 6,
+    glideTrail = 7, glideSway = 2.5,
     glideSmooth = 6, footDropSpeed = 140, footProbeInterval = 0.075,
     legPoseInterval = 0.025, armPoseInterval = 0.025,
     filterInterval = 0.75, stillTimeout = 3, stillDistance = 10,
@@ -499,14 +500,24 @@ local function teleportCandidate(ply, current, recovering, groundFilter, collisi
     return nil
 end
 
+-- The sight ray ignores the owner, vehicles and props (including a seat
+-- enclosing the eye). World geometry, map brushes and other actors still hit.
+-- Navigation, foot probes and the owner-safety ray keep their own filters.
+local function aimTraceFilter(e)
+    if not valid(e) or e == owner() then return false end
+    local class = e:getClass()
+    return class == "worldspawn" or string.sub(class, 1, 5) == "func_"
+        or e:isPlayer() or e:isNPC() or e:isNextBot()
+end
+
 -- Sample the owner's aim once for both body orientation and the guns.
-local function sampleAim(ply, eye, groundFilter, requested, now)
+local function sampleAim(ply, eye, requested, now)
     local viewChanged = requested and rig.aimEye and
         (math.abs(math.angleDifference(eye.y, rig.aimEye.y)) > 2 or
          math.abs(math.angleDifference(eye.p, rig.aimEye.p)) > 2)
     if not rig.nextAim or now >= rig.nextAim or requested ~= rig.aimRequested or viewChanged then
         local start = ply:getEyePos()
-        local tr = trace.line(start, start + eye:getForward()*C.aimRange, groundFilter)
+        local tr = trace.line(start, start + eye:getForward()*C.aimRange, aimTraceFilter)
         rig.aim, rig.aimRequested, rig.aimEye = tr.HitPos, requested, eye
         rig.nextAim = now + (requested and 0.05 or 0.2)
         setVector("AimPos", rig.aim)
@@ -537,7 +548,10 @@ local function updateTorso(b, aim, requested, realVelocity, now)
         if delta:getLength() > 1 then
             local target = delta:getAngle()
             local relativeYaw = math.angleDifference(target.y, baseAngles.y)
-            pitch = pitch*(1-weight) + clamp(target.p, -C.torsoPitchLimit, C.torsoPitchLimit)*weight
+            -- Keep the torso mostly upright even for a skyward target. A large
+            -- backward tilt carries the attached shoulders behind the body;
+            -- the guns have independent pitch and still aim at the target.
+            pitch = pitch*(1-weight) + clamp(target.p, -C.torsoPitchUp, C.torsoPitchDown)*weight
             yaw = yaw*(1-weight) + clamp(relativeYaw, -C.torsoYawLimit, C.torsoYawLimit)*weight
             roll = roll*(1-weight)
         end
@@ -571,7 +585,7 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             local targetAngle = targetSpan:getAngle()
             -- Keep the hands below the shoulder line relative to the torso.
             -- The guns still point independently at the actual aim point.
-            local handPitch = clamp(targetAngle.p + C.armAimDown, -10, 55)
+            local handPitch = clamp(targetAngle.p + C.armAimDown, -10, 30)
             local handYaw = clamp(math.angleDifference(targetAngle.y, 0), -55, 55)
             local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), Angle(handPitch, handYaw, 0))
             if switched and requested and valid(arm.shoulder) then
@@ -1078,7 +1092,7 @@ local function update()
     -- During firing, face the AIM POINT from the mech (not just the owner's
     -- view yaw): looking at the ground or sideways needs a different heading.
     local requested = not teleported and ((keyDown and now - keyTime < 0.35) or wire.ports.FireCommand ~= 0)
-    local aim = sampleAim(ply, eyeAngles, groundFilter, requested, now)
+    local aim = sampleAim(ply, eyeAngles, requested, now)
     local faceYaw = nil
     local aimDelta = horiz(aim - pos)
     if requested and aimDelta:getLength() > 2 then faceYaw = aimDelta:getAngle().y

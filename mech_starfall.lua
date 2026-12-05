@@ -11,11 +11,12 @@ Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
 Without camera permission, aim falls back to the server player eye view.
 Sight ignores entities, not world. Weapons can still hit props; safety is approximate.
-Optional ENTITY parts attach to Bone* outputs; gun and arm parts face +X. HideBones=1 hides markers.
+Optional ENTITY parts attach to invisible Bone* outputs; gun and arm parts face +X.
+HideBones is retained for Wire compatibility; bones are always invisible.
 Shoulders stay attached to the torso; arm bones pitch only, while guns track the target.
 Original parents are restored on shutdown, but bone/attachment bindings are not.
 The frozen Base moves kinematically; local avoidance can fail.
-Requires 38 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
+Requires 20 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
 hologram.create, hologram.setRenderProperty, entities.setParent, entities.enableMotion,
 entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
 ]]
@@ -43,7 +44,6 @@ local C = {
     glideSmooth = 6, footDropSpeed = 140, footProbeInterval = 0.075,
     legPoseInterval = 0.04, armPoseInterval = 0.04,
     filterInterval = 0.75, stillTimeout = 3, stillDistance = 10,
-    boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
     armRaiseTime = 0.45, aimRange = 16000, muzzleOwnerSafety = true,
 }
@@ -228,56 +228,31 @@ local function collectInputs()
     return p
 end
 
-local function marker(parent)
-    local h = makeHolo(parent:getPos(), parent:getAngles(), parent)
-    local size = Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize)
-    h:setSize(size)
-    rig.markers[#rig.markers + 1] = {h = h, size = size}
-end
-local function showMarkers()
-    local hidden = wire.ports.HideBones ~= 0
-    if rig.markersHidden == hidden then return end
-    rig.markersHidden = hidden
-    for _, entry in ipairs(rig.markers) do
-        if valid(entry.h) then entry.h:setSize(hidden and Vector(0, 0, 0) or entry.size) end
-    end
-end
 local function requiredHolos()
-    return 38 -- 20 joints + 18 independent markers
+    return 20 -- invisible joints only
 end
 local function setup(p)
     local b = p.Base
     local body = partJoint(p.Pelvis, b, b:localToWorld(C.offset), b:getAngles())
     rig.body = body
-    marker(body)
     local function leg(hip, thigh, foot, side)
         local root = joint(body, body:localToWorld(Vector(C.hipForward, side * (C.legWidth + C.hipSide), -C.hipHeight)), body:getAngles())
         local upper = partJoint(hip, root, root:getPos(), root:getAngles())
         local lower = partJoint(thigh, upper, upper:localToWorld(Vector(C.kneeOffset, 0, C.thigh)), upper:getAngles())
         local toe = partJoint(foot, lower, lower:localToWorld(Vector(C.footOffset, 0, C.shin)), lower:getAngles())
-        marker(upper)
-        marker(lower)
-        marker(toe)
         return {root = root, upper = upper, lower = lower, toe = toe}
     end
     rig.left = leg(p.LHip, p.LThigh, p.LFoot, 1)
     rig.right = leg(p.RHip, p.RThigh, p.RFoot, -1)
     local torso = partJoint(p.Torso, b, b:localToWorld(C.torsoOffset), b:getAngles())
     rig.torso = torso
-    marker(torso)
     rig.gunLeft = partJoint(p.GunLeft, torso, torso:localToWorld(Vector(40, 55, -45)), torso:getAngles())
     rig.gunRight = partJoint(p.GunRight, torso, torso:localToWorld(Vector(40, -55, -45)), torso:getAngles())
-    marker(rig.gunLeft)
-    marker(rig.gunRight)
     local function arm(side, upperPart, forearmPart)
         local shoulder = joint(torso, torso:localToWorld(Vector(0, side*55, 20)), torso:getAngles())
         local elbow = joint(torso, torso:localToWorld(Vector(0, side*55, -32)), torso:getAngles())
         local upper = partJoint(upperPart, shoulder, shoulder:localToWorld(Vector(C.armLength*0.5, 0, 0)), shoulder:getAngles())
         local forearm = partJoint(forearmPart, elbow, elbow:localToWorld(Vector(C.armLength*0.5, 0, 0)), elbow:getAngles())
-        marker(shoulder)
-        marker(elbow)
-        marker(upper)
-        marker(forearm)
         return {shoulder = shoulder, elbow = elbow, upper = upper, forearm = forearm}
     end
     rig.armLeft, rig.armRight = arm(1, p.LUpperArm, p.LForearm), arm(-1, p.RUpperArm, p.RForearm)
@@ -682,7 +657,7 @@ local function update()
         local halfX = math.max(math.abs(mins.x), math.abs(maxs.x))
         local halfY = math.max(math.abs(mins.y), math.abs(maxs.y))
         local radius = math.max(8, math.sqrt(halfX*halfX + halfY*halfY))
-        rig = {parts = p, holos = {}, holoLookup = {}, markers = {}, saved = {}, building = true, sampleTime = now,
+        rig = {parts = p, holos = {}, holoLookup = {}, saved = {}, building = true, sampleTime = now,
             baseWasFrozen = b:isFrozen(), baseManaged = true, armBlend = 0, speed = 0,
             glideVelocity = Vector(0, 0, 0), side = nil,
             teleportIndex = 0, following = false, placed = false,
@@ -741,7 +716,6 @@ local function update()
             b:setFrozen(true)
             b:getPhysicsObject():setVelocity(Vector(0, 0, 0))
         end
-        showMarkers()
         stopOutputs(true)
         setStatus("Edit mode: movement and fire paused")
         return
@@ -788,7 +762,6 @@ local function update()
     end
     prune(groundFilter)
     prune(collisionFilter)
-    showMarkers()
     updateStage = "navigation"
     local pos, yaw = b:getPos(), b:getAngles().y
     local playerPos = ply:getPos()

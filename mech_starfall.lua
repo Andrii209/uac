@@ -17,8 +17,8 @@ Shoulders stay attached to the torso; arm bones pitch only, while guns track the
 Original parents are restored on shutdown, but bone/attachment bindings are not.
 The frozen Base moves kinematically; local avoidance can fail.
 Requires 20 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
-hologram.create, hologram.setRenderProperty, entities.setParent, entities.enableMotion,
-entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
+hologram.create, hologram.setRenderProperty, entities.setRenderProperty, entities.setParent,
+entities.enableMotion, entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
 ]]
 
 local C = {
@@ -182,6 +182,8 @@ local function makeHolo(pos, ang, parent)
     if not valid(h) then error("Could not create hologram") end
     rig.holos[#rig.holos + 1] = h
     rig.holoLookup[h] = true
+    -- Keep the bone networked for its children; hide only the hologram model.
+    h:setColor4Part(255, 255, 255, 0)
     if parent then h:setParent(parent) end
     if rig.building then coroutine.yield() end
     return h

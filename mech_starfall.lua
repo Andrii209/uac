@@ -41,7 +41,8 @@ local C = {
     thigh = 60, shin = 50, footGroundOffset = 10,
     hipForward = 0, hipHeight = 0, hipSide = 0,
     kneeOffset = 0, footOffset = 0,
-    armLength = 52, armReach = 86, armRestPitch = 25, torsoOffset = Vector(0, 0, 30),
+    armLength = 52, armReach = 86, armRestPitch = 25, armAimDown = 18,
+    torsoOffset = Vector(0, 0, 30),
     torsoPitchLimit = 65, torsoYawLimit = 75, torsoTurnSpeed = 150,
     sideDistance = 300, sideBack = 65,
     positionStop = 28, positionResume = 48, keepAway = 185,
@@ -53,7 +54,8 @@ local C = {
     recoveryDelay = 6, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
     glideTrail = 4, glideSway = 6,
-    glideSmooth = 6, footFloorAdjust = 3, legPoseInterval = 0.025, armPoseInterval = 0.025,
+    glideSmooth = 6, footDropSpeed = 140, footProbeInterval = 0.075,
+    legPoseInterval = 0.025, armPoseInterval = 0.025,
     filterInterval = 0.75, stillTimeout = 3, stillDistance = 10,
     boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
@@ -387,24 +389,54 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
     local sway = math.sin(rig.glidePhase)*C.glideSway*amount
     -- Both feet stay near the ground. The small opposite fore/aft shifts
     -- animate the legs during skating without a walking or hopping cycle.
+    rig.feetSettling = false
     local function slideFoot(leg, sign)
         local p = body:localToWorld(Vector(C.kneeForward - forward*C.glideTrail + sway*sign,
             sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
-        if reset or not leg.nextFloor or now >= leg.nextFloor then
-            leg.floorZ, leg.nextFloor = floorAt(p, groundFilter), now + 0.1
+        local hipPos = leg.upper:getPos()
+        local probeMoved = leg.lastProbePos and horiz(p - leg.lastProbePos):getLength() > 0.1
+        if reset or not leg.nextFloor or now + 0.0001 >= leg.nextFloor or probeMoved then
+            -- Start the downward trace above reachable foot surfaces, not
+            -- below a raised ledge that would make the trace start inside it.
+            -- floorAt starts 100 units above its argument.
+            local sample = Vector(p.x, p.y, hipPos.z + C.thigh + C.shin + 2 - 100)
+            leg.floorZ = floorAt(sample, groundFilter)
+            leg.nextFloor, leg.lastProbePos = now + C.footProbeInterval, p
         end
         local floorZ = leg.floorZ
-        if floorZ then
-            -- Small terrain correction only: never pull a foot across the floor.
-            local dz = clamp(floorZ + C.footGroundOffset - p.z, -C.footFloorAdjust, C.footFloorAdjust)
-            p = p + Vector(0, 0, dz)
+        local goalZ = floorZ and floorZ + C.footGroundOffset or p.z
+        if reset or not leg.footZ then
+            leg.footZ = goalZ
+        elseif floorZ then
+            -- Rise immediately to avoid penetrating a new step; lower smoothly
+            -- after descending. Never pull the foot below a detected floor.
+            leg.footZ = math.max(goalZ, math.approach(leg.footZ, goalZ, C.footDropSpeed*dt))
+        else
+            leg.footZ = math.approach(leg.footZ, goalZ, C.footDropSpeed*dt)
         end
-        local hipPos = leg.upper:getPos()
+        if math.abs(leg.footZ - goalZ) > 0.05 then rig.feetSettling = true end
+        p = Vector(p.x, p.y, leg.footZ)
         local reach = p - hipPos
         local maxReach = C.thigh + C.shin - 0.5
-        if reach:getLength() > maxReach then p = hipPos + norm(reach)*maxReach end
-        ik(leg, p)
-        leg.toe:setAngles(Angle(0, b:getAngles().y, 0))
+        if reach:getLength() > maxReach then
+            -- Keep XY and choose the closest reachable height. On a deep drop
+            -- the foot can float, but must not be pushed below the floor.
+            local horizontal = horiz(reach)
+            if horizontal:getLength() >= maxReach then
+                horizontal = norm(horizontal)*(maxReach - 0.1)
+                p = Vector(hipPos.x + horizontal.x, hipPos.y + horizontal.y, p.z)
+            end
+            local vertical = math.sqrt(math.max(0, maxReach*maxReach - horizontal:dot(horizontal)))
+            p = Vector(p.x, p.y, clamp(p.z, hipPos.z - vertical, hipPos.z + vertical))
+        end
+        -- A stationary mech still checks the terrain, but avoids redundant IK
+        -- and networked joint writes when the local foot target is unchanged.
+        local localTarget = body:worldToLocal(p)
+        if reset or not leg.lastLocalTarget or (localTarget - leg.lastLocalTarget):getLength() > 0.03 then
+            ik(leg, p)
+            leg.toe:setAngles(Angle(0, b:getAngles().y, 0))
+            leg.lastLocalTarget = localTarget
+        end
     end
     slideFoot(rig.left, 1)
     slideFoot(rig.right, -1)
@@ -489,8 +521,12 @@ local function updateTorso(b, aim, requested, realVelocity, now)
     local dt = clamp(now - (rig.lastTorsoPose or (now - 0.05)), 0, 0.2)
     rig.lastTorsoPose, rig.nextTorsoPose = now, now + C.armPoseInterval
     local baseAngles = b:getAngles()
-    local speedForward = clamp(realVelocity:dot(baseAngles:getForward()) / C.maxSpeed, -1, 1)
-    local speedSide = clamp(realVelocity:dot(baseAngles:getRight()) / C.maxSpeed, -1, 1)
+    -- Physics samples can alternate between zero and a larger displacement;
+    -- filter them before they influence the torso and attached arms.
+    rig.torsoVelocity = math.lerpVector(clamp(dt*6, 0, 1),
+        rig.torsoVelocity or Vector(0, 0, 0), horiz(realVelocity))
+    local speedForward = clamp(rig.torsoVelocity:dot(baseAngles:getForward()) / C.maxSpeed, -1, 1)
+    local speedSide = clamp(rig.torsoVelocity:dot(baseAngles:getRight()) / C.maxSpeed, -1, 1)
     local phase = now * 1.2
     local pitch = math.sin(phase) * 1.2 + speedForward*3
     local yaw = math.sin(phase*0.7) * 1.5
@@ -521,38 +557,41 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
         rig.lastArmPose, rig.armRequested = now, requested
         rig.armBlend = math.approach(rig.armBlend, requested and 1 or 0, poseDt / C.armRaiseTime)
         rig.nextArmPose = now + ((requested or rig.armBlend > 0) and C.armPoseInterval or 0.2)
+        -- All arm servo state is torso-local. Parent movement then carries the
+        -- arms coherently instead of the world-space filter fighting the base.
+        local torso = rig.torso
+        local localAim = torso:worldToLocal(aim)
         local function aimGun(h, arm, sign)
-            local torso = rig.torso
-            -- Shoulders move forward and up as the arms raise; their joints
-            -- also rotate with the upper arm instead of remaining fixed.
-            local shoulder = torso:localToWorld(Vector(6*rig.armBlend,
-                sign*(55 + 2*rig.armBlend), 20 + 6*rig.armBlend))
-            local origin = torso:getPos()
-            local down = norm(torso:localToWorld(Vector(0, 0, -1)) - origin)
-            local rest = torso:localToWorldAngles(Angle(C.armRestPitch, 0, 0))
+            local shoulder = Vector(6*rig.armBlend, sign*(55 + 2*rig.armBlend), 20 + 6*rig.armBlend)
+            local down = Vector(0, 0, -1)
+            local rest = Angle(C.armRestPitch, 0, 0)
             local restSpan = (down + rest:getForward())*C.armLength
-            local targetSpan = aim - shoulder
+            local targetSpan = localAim - shoulder
             if targetSpan:getLength() < 1 then targetSpan = restSpan end
-            local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), targetSpan:getAngle())
+            local targetAngle = targetSpan:getAngle()
+            -- Keep the hands below the shoulder line relative to the torso.
+            -- The guns still point independently at the actual aim point.
+            local handPitch = clamp(targetAngle.p + C.armAimDown, -10, 55)
+            local handYaw = clamp(math.angleDifference(targetAngle.y, 0), -55, 55)
+            local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), Angle(handPitch, handYaw, 0))
             if switched and requested and valid(arm.shoulder) then
-                local current = h:getPos() - arm.shoulder:getPos()
+                local current = torso:worldToLocal(h:getPos()) - torso:worldToLocal(arm.shoulder:getPos())
                 if current:getLength() > 1 then arm.poseAngle = current:getAngle() end
-                arm.gunAngle = h:getAngles()
+                arm.gunAngle = torso:worldToLocalAngles(h:getAngles())
             end
-            local alpha = clamp(poseDt*10, 0, 1)
+            local alpha = clamp(poseDt*8, 0, 1)
             local function smoothAngle(current, target)
                 if not current then return target end
-                local step = 360*poseDt
-                return Angle(math.approachAngle(current.p, target.p, step),
-                    math.approachAngle(current.y, target.y, step),
-                    math.approachAngle(current.r, target.r, step))
+                local filtered = math.lerpAngle(alpha, current, target)
+                local step = 240*poseDt
+                return Angle(math.approachAngle(current.p, filtered.p, step),
+                    math.approachAngle(current.y, filtered.y, step),
+                    math.approachAngle(current.r, filtered.r, step))
             end
             arm.poseAngle = smoothAngle(arm.poseAngle, wanted)
             local direction = arm.poseAngle:getForward()
             local distance = restSpan:getLength()*(1-rig.armBlend) + C.armReach*rig.armBlend
             distance = clamp(distance, 1, 2*C.armLength - 0.1)
-            -- Two equal bones and a bounded reach prevent the elbow folding
-            -- like an accordion at steep aiming angles.
             local bend = down - direction*down:dot(direction)
             local previous = arm.bend and (arm.bend - direction*arm.bend:dot(direction)) or nil
             if bend:getLength() < 0.15 then
@@ -570,16 +609,16 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             local elbow = shoulder + direction*(distance*0.5)
                 + bend*math.sqrt(math.max(0, C.armLength*C.armLength - distance*distance*0.25))
             local hand = shoulder + direction*distance
-            arm.shoulder:setPos(shoulder)
-            arm.shoulder:setAngles((elbow - shoulder):getAngle())
-            arm.elbow:setPos(elbow)
-            arm.elbow:setAngles((hand - elbow):getAngle())
-            h:setPos(hand)
-            local gunDelta = aim - hand
+            arm.shoulder:setPos(torso:localToWorld(shoulder))
+            arm.shoulder:setAngles(torso:localToWorldAngles((elbow - shoulder):getAngle()))
+            arm.elbow:setPos(torso:localToWorld(elbow))
+            arm.elbow:setAngles(torso:localToWorldAngles((hand - elbow):getAngle()))
+            h:setPos(torso:localToWorld(hand))
+            local gunDelta = localAim - hand
             local gunTarget = gunDelta:getLength() > 1 and gunDelta:getAngle() or rest
             local gunWanted = math.lerpAngle(rig.armBlend, rest, gunTarget)
             arm.gunAngle = smoothAngle(arm.gunAngle, gunWanted)
-            h:setAngles(arm.gunAngle)
+            h:setAngles(torso:localToWorldAngles(arm.gunAngle))
             return direction:dot(wanted:getForward()) > 0.9999
                 and arm.gunAngle:getForward():dot(gunWanted:getForward()) > 0.9999
         end
@@ -718,7 +757,7 @@ local function update()
     if rig.editing then
         rig.editing, rig.armBlend, rig.armRestReady = false, 0, false
         rig.nextArmPose, rig.nextTorsoPose, rig.nextAim, rig.lastLegPose = nil, nil, nil, nil
-        rig.glideVelocity, rig.lastProgress, rig.sampleTime = Vector(0, 0, 0), now, now
+        rig.glideVelocity, rig.torsoVelocity, rig.lastProgress, rig.sampleTime = Vector(0, 0, 0), nil, now, now
         rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
     end
     setNormal("Editing", 0)
@@ -1054,11 +1093,13 @@ local function update()
     local actualPos, actualYaw = b:getPos(), b:getAngles().y
     local poseChanged = not rig.legPosePos or (actualPos - rig.legPosePos):getLength() > 0.5
         or math.abs(math.angleDifference(actualYaw, rig.legPoseYaw)) > 0.5
-        or rig.glideVelocity:getLength() > 0.5
-    if resetFeet or not rig.lastLegPose or (poseChanged and now + 0.0001 >= rig.lastLegPose + C.legPoseInterval) then
+        or rig.glideVelocity:getLength() > 0.5 or rig.feetSettling
+    local terrainDue = not rig.nextLegTerrain or now + 0.0001 >= rig.nextLegTerrain
+    if resetFeet or not rig.lastLegPose or terrainDue or (poseChanged and now + 0.0001 >= rig.lastLegPose + C.legPoseInterval) then
         local legDt = clamp(now - (rig.lastLegPose or (now - dt)), 0, 0.2)
         updateGlide(b, body, legDt, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet, now)
         rig.lastLegPose, rig.legPosePos, rig.legPoseYaw = now, actualPos, actualYaw
+        if terrainDue or resetFeet then rig.nextLegTerrain = now + C.footProbeInterval end
     end
     updateStage = "torso and arms"
     updateTorso(b, aim, requested, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), now)

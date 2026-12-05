@@ -18,9 +18,11 @@ https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
    При штатном выключении исходное состояние заморозки Base восстанавливается.
 3. Когда владелец далеко, мех ищет свободное место на земле рядом и телепортируется
    туда. Если свободного места нет, он ждёт и повторяет поиск; в игрока не телепортируется.
-   Мех занимает место сбоку от направления владельца, иногда меняет позицию,
-   а если владелец слишком близко - старается отъехать. Локальный обход
-   препятствий ограничен, navmesh нет. Настройки находятся ниже.
+   Мех держится сбоку и иногда меняет фланг по маршруту вокруг владельца.
+   Вблизи он поворачивается по взгляду владельца, издали - по маршруту движения.
+   При преграде он пытается обойти её или сменить фланг; после долгого застревания
+   ищет безопасное место для восстановления. Это не navmesh и не гарантированный
+   поиск пути по сложной карте. Настройки находятся ниже.
 4. При удержании F ОБЕ руки поднимаются и наводятся на взгляд владельца; только
    после подъёма на Wire-выходы FireLeft и FireRight подаётся 1. Fire = их ИЛИ.
    Подключите эти NORMAL-выходы к входам стрельбы вашего оружия вручную. Можно
@@ -54,14 +56,17 @@ local C = {
     kneeOffset = 0, footOffset = 0,
     armOffset = Vector(-5, 0, -20),
     armRight = Vector(-5, -80, 60), armLeft = Vector(-5, 80, 60),
-    sideDistance = 300, sideBack = 65, sideWander = 60,
+    sideDistance = 300, sideBack = 65,
     positionStop = 35, positionResume = 75, keepAway = 185,
-    repositionInterval = 7, headingSpeed = 120, farFaceDistance = 650,
+    sideSwitchMin = 11, sideSwitchMax = 16, sideSwitchRetry = 3,
+    formationTurnSpeed = 55, formationStableDelay = 2.5, nearEnter = 500, nearExit = 700,
     maxSpeed = 155, acceleration = 300,
-    turnSpeed = 220, forwardYawOffset = 0, -- поворот модели, если +X не её перед
+    turnSpeed = 140, forwardYawOffset = 0, -- поворот модели, если +X не её перед
     avoidProbe = 90, avoidLock = 0.7, sideSwitchBlocked = 3,
+    recoveryDelay = 8, progressDistance = 20, progressGoalChange = 160,
     groundProbe = 450, maxStep = 22, maxSlope = 0.70,
-    glideTrail = 20, glideCrouch = 5, glidePitch = 9, glideRoll = 9, glideSmooth = 6,
+    glideTrail = 6, glideCrouch = 2, glidePitch = 4, glideRoll = 4,
+    glideSmooth = 6, footFloorAdjust = 3,
     boneMarkerSize = 6,
     teleportDistance = 2200, teleportRadius = 340, teleportRetry = 2,
     armRaiseTime = 0.25, aimRange = 16000, muzzleOwnerSafety = true,
@@ -333,8 +338,8 @@ local function standingAt(x, y, referenceZ, groundFilter)
     return Vector(x, y, z + C.standHeight - C.offset.z)
 end
 
--- Both feet slide together near the ground instead of lifting in walking steps.
--- The body crouches and leans with the smoothed motion vector, AC-style.
+-- Fixed stance in the body frame: both feet rotate with the pelvis rather
+-- than lagging in world space. The only animation is a small, smoothed lean.
 local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     local blend = clamp(dt * C.glideSmooth, 0, 1)
     if reset then rig.glideVelocity = Vector(0, 0, 0) end
@@ -345,14 +350,19 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     local amount = clamp(rig.glideVelocity:getLength() / C.maxSpeed, 0, 1)
     body:setPos(b:localToWorld(C.offset + Vector(0, 0, -amount*C.glideCrouch)))
     body:setAngles(b:localToWorldAngles(Angle(forward*C.glidePitch, 0, -side*C.glideRoll)))
-    local trail = rig.glideVelocity * (-C.glideTrail / C.maxSpeed)
     local function slideFoot(leg, sign)
-        local goal = body:localToWorld(Vector(C.kneeForward, sign*C.stanceWidth, -C.height)) + trail
-        if reset or not leg.footPos then leg.footPos = goal end
-        local p = math.lerpVector(blend, leg.footPos, goal)
+        local p = body:localToWorld(Vector(C.kneeForward - forward*C.glideTrail,
+            sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
         local floorZ = floorAt(p, groundFilter)
-        if floorZ then p = Vector(p.x, p.y, floorZ + C.footGroundOffset) end
-        leg.footPos = p
+        if floorZ then
+            -- Small terrain correction only: never pull a foot across the floor.
+            local dz = clamp(floorZ + C.footGroundOffset - p.z, -C.footFloorAdjust, C.footFloorAdjust)
+            p = p + Vector(0, 0, dz)
+        end
+        local hipPos = leg.upper:getPos()
+        local reach = p - hipPos
+        local maxReach = C.thigh + C.shin - 0.5
+        if reach:getLength() > maxReach then p = hipPos + norm(reach)*maxReach end
         ik(leg, p)
         leg.toe:setAngles(Angle(0, b:getAngles().y, 0))
     end
@@ -360,11 +370,48 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset)
     slideFoot(rig.right, -1)
 end
 
--- Trace one candidate per update. Never blacklist the owner in the occupancy
--- hull; other players and props also block the destination.
-local function teleportCandidate(ply, groundFilter, collisionFilter, now)
+local function flankPoint(playerPos, forward, right, side)
+    return playerPos + right*(side*C.sideDistance) - forward*C.sideBack
+end
+
+local function switchWaypoint(playerPos, forward, right, side, direction)
+    local depth, lateral = C.keepAway + 120, C.keepAway + 45
+    return playerPos + forward*(direction*depth) + right*(side*lateral)
+end
+
+-- Find a safe two-stage passage in front of or behind the owner. It stays
+-- outside the keep-away circle and is collision-checked, not a direct crossing.
+local function startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter)
+    if rig.switch or rig.evading then return false end
+    local oldSide, newSide = rig.side, -rig.side
+    local dest = flankPoint(playerPos, forward, right, newSide)
+    local stand = standingAt(dest.x, dest.y, playerPos.z + 100, groundFilter)
+    if not stand or not hullClear(stand, stand, collisionFilter) then return false end
+    local fallback = nil
+    for _, sign in ipairs({-1, 1}) do
+        local a = switchWaypoint(playerPos, forward, right, oldSide, sign)
+        local z = switchWaypoint(playerPos, forward, right, newSide, sign)
+        local aStand = standingAt(a.x, a.y, playerPos.z + 100, groundFilter)
+        local zStand = standingAt(z.x, z.y, playerPos.z + 100, groundFilter)
+        if aStand and zStand and hullClear(aStand, aStand, collisionFilter)
+            and hullClear(zStand, zStand, collisionFilter)
+            and hullClear(aStand, zStand, collisionFilter) then
+            if hullClear(pos, aStand, collisionFilter) then fallback = sign break end
+            if not fallback then fallback = sign end
+        end
+    end
+    if not fallback then return false end
+    rig.switch = {from = oldSide, to = newSide, direction = fallback, stage = 1, started = now}
+    rig.side, rig.following = newSide, true
+    rig.avoidDir, rig.avoidUntil, rig.progressGoal = nil, 0, nil
+    return true
+end
+
+-- One destination per update, tested for ground, other actors and props.
+-- Recovery also rejects the current position so it cannot "teleport" in place.
+local function teleportCandidate(ply, current, recovering, groundFilter, collisionFilter, now)
     if now < (rig.nextTeleport or 0) then return nil end
-    local right = Angle(0, rig.ownerHeading, 0):getRight() * rig.side
+    local right = Angle(0, rig.formationHeading, 0):getRight() * rig.side
     local offsets = {0, 45, -45, 90, -90, 135, -135, 180}
     local heading = right:getAngle().y + offsets[rig.teleportIndex + 1]
     local direction = Angle(0, heading, 0):getForward()
@@ -375,7 +422,8 @@ local function teleportCandidate(ply, groundFilter, collisionFilter, now)
         rig.teleportIndex = 0
         rig.nextTeleport = now + C.teleportRetry
     end
-    if dest and hullClear(dest, dest, collisionFilter) then return dest end
+    if dest and (not recovering or horiz(dest - current):getLength() > 80)
+        and hullClear(dest, dest, collisionFilter) then return dest end
     return nil
 end
 
@@ -439,7 +487,7 @@ local function update()
         local radius = math.max(8, math.sqrt(halfX*halfX + halfY*halfY))
         rig = {parts = p, holos = {}, markers = {}, saved = {}, building = true, sampleTime = now,
             baseWasFrozen = b:isFrozen(), baseManaged = true, armBlend = 0, speed = 0,
-            glideVelocity = Vector(0, 0, 0), side = nil, foreOffset = -C.sideBack,
+            glideVelocity = Vector(0, 0, 0), side = nil,
             teleportIndex = 0, following = false, placed = false,
             hullMin = Vector(-radius, -radius, mins.z + 1),
             hullMax = Vector(radius, radius, maxs.z)}
@@ -483,6 +531,9 @@ local function update()
     end
     if not valid(ply) or not ply:isAlive() or b:isPlayerHolding() then
         rig.placed, rig.armBlend, rig.speed = false, 0, 0
+        rig.sampleTime, rig.lastProgress, rig.previousPos = now, now, nil
+        rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
+        rig.unplacedSince, rig.netProgress = nil, 0
         stopOutputs()
         setStatus("Ожидание: владелец мёртв или Base удерживается")
         return
@@ -504,54 +555,54 @@ local function update()
     local playerPos = ply:getPos()
     local relative = horiz(pos - playerPos)
     local distance = relative:getLength()
-    local ownerVel = horiz(ply:getVelocity())
-    local desiredHeading = ownerVel:getLength() > 30 and ownerVel:getAngle().y or ply:getEyeAngles().y
-    if not rig.ownerHeading then rig.ownerHeading = desiredHeading end
-    rig.ownerHeading = math.approachAngle(rig.ownerHeading, desiredHeading, C.headingSpeed*dt)
-    local frame = Angle(0, rig.ownerHeading, 0)
+    local eyeYaw = ply:getEyeAngles().y
+    if not rig.formationHeading then rig.formationHeading = eyeYaw end
+    -- Do not swap left/right on backwards movement or brief mouse flicks.
+    -- A stationary player's sustained new view updates the flank only after a
+    -- delay; the mech's own facing still tracks the view immediately nearby.
+    if not rig.stableView or math.abs(math.angleDifference(eyeYaw, rig.stableView)) > 12 then
+        rig.stableView, rig.stableViewSince = eyeYaw, now
+    end
+    local walking = horiz(ply:getVelocity()):getLength() > 30
+    if walking or now - rig.stableViewSince >= C.formationStableDelay then
+        rig.formationHeading = math.approachAngle(rig.formationHeading, eyeYaw, C.formationTurnSpeed*dt)
+    end
+    local frame = Angle(0, rig.formationHeading, 0)
     local forward, right = frame:getForward(), frame:getRight()
+    if rig.nearOwner == nil then rig.nearOwner = distance < C.nearEnter end
+    if rig.nearOwner and distance > C.nearExit then rig.nearOwner = false
+    elseif not rig.nearOwner and distance < C.nearEnter then rig.nearOwner = true end
     if not rig.side then
         rig.side = relative:dot(right) >= 0 and 1 or -1
-        rig.nextReposition = now + C.repositionInterval
+        rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
     end
     if distance < C.keepAway and not rig.evading then
-        -- Pick the nearer side first, then retreat radially instead of crossing
-        -- through the owner to get to the opposite side.
         if relative:getLength() > 1 then rig.side = relative:dot(right) >= 0 and 1 or -1 end
-        rig.evading, rig.following = true, true
-        rig.foreOffset = -C.sideBack
-        rig.nextReposition = now + C.repositionInterval
-        rig.avoidDir, rig.avoidUntil = nil, 0
+        rig.evading, rig.following, rig.switch = true, true, nil
+        rig.nextSideSwitch = now + C.sideSwitchRetry
+        rig.avoidDir, rig.avoidUntil, rig.progressGoal = nil, 0, nil
     elseif rig.evading and distance >= C.keepAway + 34 then
         rig.evading = false
     end
-    if not rig.evading and distance < C.sideDistance + 200 and now >= rig.nextReposition then
-        -- Make small forward/back changes while remaining on the same flank.
-        rig.roamSign = -(rig.roamSign or -1)
-        rig.foreOffset = -C.sideBack + rig.roamSign*C.sideWander
-        rig.nextReposition = now + C.repositionInterval
-    end
-    local target = playerPos + right * (rig.side*C.sideDistance) + forward*rig.foreOffset
-    if rig.evading then
-        local away = norm(relative)
-        if away:isZero() then away = right * rig.side end
-        target = pos + away * math.max(0, C.keepAway + 35 - distance)
-    end
-    wire.ports.TargetPos = target
     wire.ports.Teleported = 0
     local resetFeet, teleported = false, false
-    if distance > C.teleportDistance then
-        local dest = teleportCandidate(ply, groundFilter, collisionFilter, now)
+    local tooFar = distance > C.teleportDistance
+    if tooFar or rig.recoverRequested then
+        local dest = teleportCandidate(ply, pos, not tooFar, groundFilter, collisionFilter, now)
         if dest then
             pos = dest
-            yaw = rig.ownerHeading - C.forwardYawOffset
+            yaw = eyeYaw - C.forwardYawOffset
             moveBase(pos, yaw)
             rig.placed, rig.speed, rig.following, rig.evading = true, 0, false, false
+            rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
+            rig.lastProgress, rig.unplacedSince = now, nil
             rig.nextTeleport = now + C.teleportRetry
+            rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
             rig.teleportIndex = 0
             wire.ports.Teleported = 1
             resetFeet, teleported = true, true
             distance = horiz(playerPos - pos):getLength()
+            rig.nearOwner = distance < C.nearEnter
         end
     else
         rig.teleportIndex = 0
@@ -566,15 +617,80 @@ local function update()
             rig.placed, resetFeet = true, true
         end
     end
+    local realDelta = rig.previousPos and horiz(pos - rig.previousPos) or Vector(0, 0, 0)
+    if resetFeet then realDelta = Vector(0, 0, 0) end
+    rig.previousPos = pos
     local groundZ = floorAt(pos, groundFilter)
     local grounded = rig.placed and groundZ ~= nil and math.abs(pos.z - (groundZ + C.standHeight - C.offset.z)) < C.maxStep + 2
-    local moving = false
+    if not grounded then
+        rig.unplacedSince = rig.unplacedSince or now
+        if now - rig.unplacedSince >= C.recoveryDelay then rig.recoverRequested = true end
+    else
+        rig.unplacedSince = nil
+    end
+
+    local home = flankPoint(playerPos, forward, right, rig.side)
+    -- If the intended flank is inside a wall, change sides before reaching it.
+    if grounded and rig.nearOwner and not rig.evading and not rig.switch and not teleported
+        and now >= (rig.nextFlankProbe or 0) then
+        rig.nextFlankProbe = now + 0.5
+        local stand = standingAt(home.x, home.y, playerPos.z + 100, groundFilter)
+        if not stand or not hullClear(stand, stand, collisionFilter) then
+            rig.slotBlockedSince = rig.slotBlockedSince or now
+            if now - rig.slotBlockedSince >= 1 then
+                if startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter) then
+                    rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
+                end
+                rig.slotBlockedSince = now
+            end
+        else
+            rig.slotBlockedSince = nil
+        end
+    end
+    -- Only change sides once the mech has settled near its flank. Each switch
+    -- has two waypoints around the player, not a line through their body.
+    if grounded and rig.nearOwner and not rig.evading and not rig.switch and not teleported
+        and now >= rig.nextSideSwitch and horiz(home - pos):getLength() < C.positionResume then
+        if startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter) then
+            rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
+        else
+            rig.nextSideSwitch = now + C.sideSwitchRetry
+        end
+    end
+    if rig.switch and now - rig.switch.started > 20 then
+        rig.switch = nil
+        rig.recoverRequested = true
+    end
+    local target = flankPoint(playerPos, forward, right, rig.side)
+    if rig.switch then
+        local sw = rig.switch
+        local waypointSide = sw.stage == 1 and sw.from or sw.to
+        target = switchWaypoint(playerPos, forward, right, waypointSide, sw.direction)
+        if horiz(target - pos):getLength() < 55 then
+            if sw.stage == 1 then
+                sw.stage = 2
+                target = switchWaypoint(playerPos, forward, right, sw.to, sw.direction)
+                rig.progressGoal, rig.lastProgress = nil, now
+            else
+                rig.switch = nil
+                target = flankPoint(playerPos, forward, right, rig.side)
+                rig.progressGoal, rig.lastProgress = nil, now
+            end
+        end
+    end
+    if rig.evading then
+        local away = norm(relative)
+        if away:isZero() then away = right * rig.side end
+        target = pos + away * math.max(0, C.keepAway + 35 - distance)
+    end
+    wire.ports.TargetPos = target
     local goalDelta = horiz(target - pos)
     local goalDistance = goalDelta:getLength()
-    if rig.evading or goalDistance > C.positionResume then rig.following = true end
-    if not rig.evading and goalDistance < C.positionStop then rig.following = false end
-    local travel = Vector(0, 0, 0)
-    if rig.following and grounded and not teleported and distance <= C.teleportDistance and goalDistance > 0.01 then
+    if rig.evading or rig.switch or goalDistance > C.positionResume then rig.following = true end
+    if not rig.evading and not rig.switch and goalDistance < C.positionStop then rig.following = false end
+    local travel, moving = Vector(0, 0, 0), false
+    if rig.following and grounded and not teleported and not rig.recoverRequested
+        and distance <= C.teleportDistance and goalDistance > 0.01 then
         local dir = norm(goalDelta)
         local function respectsOwner(point)
             local newDistance = horiz(point - playerPos):getLength()
@@ -604,13 +720,8 @@ local function update()
         else
             rig.avoidDir, rig.avoidUntil = nil, 0
         end
-        -- Near the owner face their heading while strafing. When far away,
-        -- face the route. No turn-in-place or walking cycle is required.
-        local facing = distance > C.farFaceDistance and not dir:isZero()
-            and dir:getAngle().y or rig.ownerHeading
-        yaw = math.approachAngle(yaw, facing - C.forwardYawOffset, C.turnSpeed*dt)
         rig.speed = math.approach(rig.speed, C.maxSpeed, C.acceleration*dt)
-        local stop = rig.evading and 0 or C.positionStop
+        local stop = (rig.evading or rig.switch) and 0 or C.positionStop
         local length = math.min(rig.speed*dt, math.max(0, goalDistance - stop))
         local nextXY = pos + dir*length
         local candidate = standingAt(nextXY.x, nextXY.y, pos.z, groundFilter)
@@ -621,33 +732,47 @@ local function update()
         else
             rig.speed = 0
         end
-        if moving then
-            rig.blockedSince = nil
-        elseif not rig.evading then
-            rig.blockedSince = rig.blockedSince or now
-            if now - rig.blockedSince > C.sideSwitchBlocked then
-                local other = playerPos - right * (rig.side*C.sideDistance) + forward*rig.foreOffset
-                local stand = standingAt(other.x, other.y, playerPos.z + 100, groundFilter)
-                if stand and hullClear(stand, stand, collisionFilter) then
-                    rig.side = -rig.side
-                    rig.avoidDir, rig.avoidUntil = nil, 0
-                end
-                rig.blockedSince = now
+
+        -- Detect lack of progress to the actual goal, even if local avoidance
+        -- makes tiny oscillating movements. Switching goals does not reset the
+        -- independent recovery clock; traversing a waypoint does.
+        if not rig.lastProgress then rig.lastProgress = now end
+        if not rig.progressGoal or horiz(target - rig.progressGoal):getLength() > C.progressGoalChange then
+            rig.progressGoal, rig.netProgress = target, 0
+        end
+        -- Observe real displacement on the next tick, not just a requested
+        -- physics position. Signed progress rejects back-and-forth dithering.
+        rig.netProgress = clamp((rig.netProgress or 0) + realDelta:dot(norm(goalDelta)),
+            -C.progressDistance, C.progressDistance)
+        if rig.netProgress >= C.progressDistance then
+            rig.lastProgress, rig.netProgress = now, 0
+        end
+        local stuck = now - rig.lastProgress
+        if stuck >= C.sideSwitchBlocked and not rig.switch and not rig.evading then
+            if startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter) then
+                rig.nextSideSwitch = now + math.random(C.sideSwitchMin, C.sideSwitchMax)
             end
         end
-        moveBase(pos, yaw)
+        if stuck >= C.recoveryDelay then rig.recoverRequested = true end
     else
         rig.speed = 0
-        rig.blockedSince = nil
+        if not rig.following then rig.progressGoal, rig.lastProgress = nil, now end
     end
+    -- Facing is independent of moving: while nearby, continuously track the
+    -- owner's VIEW even at rest. Far away, turn only toward actual travel.
+    local faceYaw = nil
+    if rig.nearOwner then faceYaw = eyeYaw
+    elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y end
+    if faceYaw then yaw = math.approachAngle(yaw, faceYaw - C.forwardYawOffset, C.turnSpeed*dt) end
+    if moving or faceYaw then moveBase(pos, yaw) end
     local body = rig.body
     updateGlide(b, body, dt, dt > 0 and travel*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet)
     updateArms(b, ply, dt, groundFilter, collisionFilter, teleported)
     wire.ports.Active = 1
     wire.ports.Grounded = grounded and 1 or 0
     wire.ports.Moving = moving and 1 or 0
-    if distance > C.teleportDistance and not teleported then
-        setStatus("Поиск безопасного места для телепорта")
+    if (distance > C.teleportDistance or rig.recoverRequested) and not teleported then
+        setStatus("Поиск безопасного места для восстановления")
     elseif not rig.placed then
         setStatus("Не удалось поставить Base над землёй: проверьте препятствия")
     elseif not grounded then

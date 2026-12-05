@@ -11,10 +11,10 @@ Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
 Without camera permission, aim falls back to the server player eye view.
 Sight ignores entities, not world. Weapons can still hit props; safety is approximate.
-Optional ENTITY parts attach to Bone* outputs; gun forward is +X. HideBones=1 hides markers.
+Optional ENTITY parts attach to Bone* outputs; gun and arm parts face +X. HideBones=1 hides markers.
 Original parents are restored on shutdown, but bone/attachment bindings are not.
 The frozen Base moves kinematically; local avoidance can fail.
-Requires 30 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
+Requires 38 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
 hologram.create, hologram.setRenderProperty, entities.setParent, entities.enableMotion,
 entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
 ]]
@@ -68,16 +68,17 @@ if CLIENT then
 end
 
 wire.adjustInputs(
-    {"Enable", "Disable", "FireCommand", "HideBones", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso", "EditMode"},
-    {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL"}
+    {"Enable", "Disable", "FireCommand", "HideBones", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso", "EditMode", "LUpperArm", "RUpperArm", "LForearm", "RForearm"},
+    {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
 )
 wire.adjustOutputs(
     {"Active", "Grounded", "Moving", "Fire", "FireLeft", "FireRight", "Aimed", "Teleported", "AimPos", "TargetPos", "Status",
      "BonePelvis", "BoneLHip", "BoneLKnee", "BoneLFoot", "BoneRHip", "BoneRKnee", "BoneRFoot", "BoneGunLeft", "BoneGunRight",
-     "BoneLShoulder", "BoneLElbow", "BoneRShoulder", "BoneRElbow", "BoneTorso", "Editing"},
+     "BoneLShoulder", "BoneLElbow", "BoneRShoulder", "BoneRElbow", "BoneTorso", "Editing",
+     "BoneLUpperArm", "BoneRUpperArm", "BoneLForearm", "BoneRForearm"},
     {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "VECTOR", "VECTOR", "STRING",
      "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY",
-     "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL"}
+     "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
 )
 
 local keyDown, keyTime = false, -100
@@ -121,7 +122,8 @@ local function setStatus(s)
 end
 local boneNames = {"BonePelvis", "BoneLHip", "BoneLKnee", "BoneLFoot",
     "BoneRHip", "BoneRKnee", "BoneRFoot", "BoneGunLeft", "BoneGunRight",
-    "BoneLShoulder", "BoneLElbow", "BoneRShoulder", "BoneRElbow", "BoneTorso"}
+    "BoneLShoulder", "BoneLElbow", "BoneRShoulder", "BoneRElbow", "BoneTorso",
+    "BoneLUpperArm", "BoneRUpperArm", "BoneLForearm", "BoneRForearm"}
 local function clearBoneOutputs()
     for _, name in ipairs(boneNames) do wire.ports[name] = entity(-1) end
 end
@@ -210,7 +212,8 @@ local function collectInputs()
     if not b:isValidPhys() then return nil, "Base has no physics object" end
     if b:isPlayerHolding() then return nil, "Release Base from the physgun or gravity gun" end
     p.Base, seen[b] = b, true
-    local optional = {"Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso"}
+    local optional = {"Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso",
+        "LUpperArm", "RUpperArm", "LForearm", "RForearm"}
     for _, name in ipairs(optional) do
         local e = wire.ports[name]
         if valid(e) then
@@ -239,7 +242,7 @@ local function showMarkers()
     end
 end
 local function requiredHolos()
-    return 30 -- 16 invisible joints + 14 independent joint markers
+    return 38 -- 20 joints + 18 independent markers
 end
 local function setup(p)
     local b = p.Base
@@ -265,14 +268,18 @@ local function setup(p)
     rig.gunRight = partJoint(p.GunRight, torso, torso:localToWorld(Vector(40, -55, -45)), torso:getAngles())
     marker(rig.gunLeft)
     marker(rig.gunRight)
-    local function arm(side)
+    local function arm(side, upperPart, forearmPart)
         local shoulder = joint(torso, torso:localToWorld(Vector(0, side*55, 20)), torso:getAngles())
         local elbow = joint(torso, torso:localToWorld(Vector(0, side*55, -32)), torso:getAngles())
+        local upper = partJoint(upperPart, shoulder, shoulder:localToWorld(Vector(C.armLength*0.5, 0, 0)), shoulder:getAngles())
+        local forearm = partJoint(forearmPart, elbow, elbow:localToWorld(Vector(C.armLength*0.5, 0, 0)), elbow:getAngles())
         marker(shoulder)
         marker(elbow)
-        return {shoulder = shoulder, elbow = elbow}
+        marker(upper)
+        marker(forearm)
+        return {shoulder = shoulder, elbow = elbow, upper = upper, forearm = forearm}
     end
-    rig.armLeft, rig.armRight = arm(1), arm(-1)
+    rig.armLeft, rig.armRight = arm(1, p.LUpperArm, p.LForearm), arm(-1, p.RUpperArm, p.RForearm)
 
     wire.ports.BonePelvis, wire.ports.BoneTorso = body, torso
     wire.ports.BoneLHip, wire.ports.BoneLKnee, wire.ports.BoneLFoot = rig.left.upper, rig.left.lower, rig.left.toe
@@ -280,6 +287,8 @@ local function setup(p)
     wire.ports.BoneGunLeft, wire.ports.BoneGunRight = rig.gunLeft, rig.gunRight
     wire.ports.BoneLShoulder, wire.ports.BoneLElbow = rig.armLeft.shoulder, rig.armLeft.elbow
     wire.ports.BoneRShoulder, wire.ports.BoneRElbow = rig.armRight.shoulder, rig.armRight.elbow
+    wire.ports.BoneLUpperArm, wire.ports.BoneLForearm = rig.armLeft.upper, rig.armLeft.forearm
+    wire.ports.BoneRUpperArm, wire.ports.BoneRForearm = rig.armRight.upper, rig.armRight.forearm
 end
 
 -- Trace filters must contain only valid entities.

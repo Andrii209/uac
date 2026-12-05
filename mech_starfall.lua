@@ -3,38 +3,19 @@
 --@shared
 
 --[[
-Autonomous mech base for StarfallEx + Wiremod. SAVE A DUPLICATE FIRST.
-https://thegrb93.github.io/StarfallEx/
-https://github.com/thegrb93/StarfallEx/tree/master/lua/starfall
-
-1. Wire a separate physics prop to Base using Wire's Create Entity output.
-   Leave Enable disconnected for autostart. Enable=0 or Disable=1 stops it.
-   Base must not be parented or welded to the world. The controller freezes it
-   and moves it kinematically; it is not a free physics simulation.
-2. Set the NORMAL input EditMode=1 with a Wire toggle to pause movement,
-   rotation, animation, recovery and firing. You can reposition Base with the
-   physgun; releasing it freezes it in place. Set EditMode=0 to resume.
-   Disable=1 completely shuts down and restores Base's original frozen state.
-3. The mech follows at a flank, switches sides, avoids nearby obstacles, and
-   attempts collision-checked recovery or teleportation when stuck or far away.
-   If a nearby owner is on another level it can attempt a short, bounded flight;
-   a blocked ceiling or missing landing surface can prevent reaching the owner.
-   This is local avoidance, not navmesh; a blocked map may prevent recovery.
-4. Hold X to raise the guns and aim at the owner's crosshair. Client input
-   permission is required. FireCommand=1 is a Wire alternative. Connect Fire,
-   FireLeft and/or FireRight to external weapons; the chip creates no bullets.
-   The aim trace ignores props and vehicles, but still hits the map and actors.
-   The separate owner-safety trace is approximate and does not guarantee safety.
-5. Pelvis, Torso, LHip, RHip, LThigh, RThigh, LFoot, RFoot, GunLeft and
-   GunRight are optional ENTITY inputs for separate props. Configure while
-   disabled. Their original parents are restored on shutdown, without original
-   bone/attachment bindings. Model offsets and orientation may need adjustment.
-   Bone* ENTITY outputs expose joints; only separate markers are visible.
-   HideBones=1 hides markers. The gun bone's forward direction is +X.
-6. Requires 30 holograms and permissions wire.setInputs, wire.setOutputs,
-   wire.getInputs, hologram.create, hologram.setRenderProperty,
-   entities.setParent, entities.enableMotion, entities.setPos,
-   entities.setAngles and entities.setVelocity. See the Status output for errors.
+Save a dupe first. https://thegrb93.github.io/StarfallEx/
+Wire a physics prop to Base via Create Entity; it must not be parented or welded to world.
+Enable is optional; Disable=1 stops. EditMode=1 pauses control and fire; set 0 to resume.
+Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
+Approve client input and render.renderscene for X and the actual camera view.
+Without camera permission, aim falls back to the server player eye view.
+Sight ignores entities, not world. Weapons can still hit props; safety is approximate.
+Optional ENTITY parts attach to Bone* outputs; gun forward is +X. HideBones=1 hides markers.
+Original parents are restored on shutdown, but bone/attachment bindings are not.
+The frozen Base moves kinematically; local avoidance and bounded flight can fail.
+Requires 30 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
+hologram.create, hologram.setRenderProperty, entities.setParent, entities.enableMotion,
+entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
 ]]
 
 local C = {
@@ -69,11 +50,19 @@ local C = {
 
 if CLIENT then
     if player() ~= owner() then return end
-    setupPermissionRequest({"input"}, "Allow the X key to fire the mech", true)
-    timer.create("mech_fire_key", 0.1, 0, function()
+    setupPermissionRequest({"input", "render.renderscene"}, "Allow X fire and camera-based aim", true)
+    local viewPos, viewAng, viewTime = nil, nil, -100
+    hook.add("renderscene", "mech_camera", function(pos, ang)
+        if not render.isInRenderView() then viewPos, viewAng, viewTime = pos, ang, timer.curtime() end
+    end)
+    timer.create("mech_fire_key", 0.05, 0, function()
         local down = hasPermission("input") and input.isKeyDown(KEY.X)
+        local viewReady = hasPermission("render.renderscene") and viewPos and viewAng
+            and timer.curtime() - viewTime < 0.25
         net.start("mech_fire")
         net.writeBool(down and true or false)
+        net.writeBool(viewReady and true or false)
+        if viewReady then net.writeVector(viewPos) net.writeAngle(viewAng) end
         net.send()
     end)
     return
@@ -93,16 +82,25 @@ wire.adjustOutputs(
 )
 
 local keyDown, keyTime = false, -100
+local cameraPos, cameraAng, cameraTime = nil, nil, -100
+local function finite(n) return n == n and math.abs(n) < 1000000 end
+-- Only the owner may send a fresh, nearby render-camera view.
 net.receive("mech_fire", function(_, sender)
     if sender ~= owner() then return end
-    keyDown = net.readBool()
-    keyTime = timer.curtime()
+    keyDown, keyTime = net.readBool(), timer.curtime()
+    cameraTime = -100
+    if net.readBool() then
+        local pos, ang = net.readVector(), net.readAngle()
+        if finite(pos.x) and finite(pos.y) and finite(pos.z) and finite(ang.p) and finite(ang.y) and finite(ang.r)
+            and (pos - sender:getEyePos()):getLength() <= 2048 then
+            cameraPos, cameraAng, cameraTime = pos, ang, keyTime
+        end
+    end
 end)
 
 local rig, failed, failedUntil, wasEnabled = nil, false, 0, false
 local updateStage, nextUpdateAttempt = "startup", 0
 local function errorText(err)
-    -- Starfall pcall may return a sanitized SFError table rather than a string.
     if type(err) == "table" then
         err = err.message or err.msg or "unknown Starfall error"
     end
@@ -128,8 +126,6 @@ local boneNames = {"BonePelvis", "BoneLHip", "BoneLKnee", "BoneLFoot",
 local function clearBoneOutputs()
     for _, name in ipairs(boneNames) do wire.ports[name] = entity(-1) end
 end
--- Wire TriggerOutput checks CPU and can run other chips. Do not re-trigger
--- unchanged values at the higher animation tick rate.
 local outputCache, vectorOutputCache = {}, {}
 local function setNormal(name, value)
     if outputCache[name] == value then return end
@@ -155,7 +151,6 @@ local function stopOutputs(editing)
     setNormal("Editing", editing and 1 or 0)
 end
 
--- Keep world position when detaching; original parent is restored if still valid.
 local function cleanup()
     if not rig then return end
     clearBoneOutputs()
@@ -164,7 +159,6 @@ local function cleanup()
         if valid(entry.ent) then
             local e = entry.ent
             local parent = valid(entry.parent) and entry.parent or nil
-            -- A revoked permission should not prevent cleanup of the other parts.
             pcall(function()
                 e:setParent(parent)
             end)
@@ -187,7 +181,6 @@ local function makeHolo(pos, ang, parent)
     rig.holos[#rig.holos + 1] = h
     rig.holoLookup[h] = true
     if parent then h:setParent(parent) end
-    -- Spread creation across ticks to avoid a large one-frame CPU spike.
     if rig.building then coroutine.yield() end
     return h
 end
@@ -232,7 +225,6 @@ local function collectInputs()
     return p
 end
 
--- Show only individual joint markers; no limb segments or connectors.
 local function marker(parent)
     local h = makeHolo(parent:getPos(), parent:getAngles(), parent)
     local size = Vector(C.boneMarkerSize, C.boneMarkerSize, C.boneMarkerSize)
@@ -291,7 +283,7 @@ local function setup(p)
     wire.ports.BoneRShoulder, wire.ports.BoneRElbow = rig.armRight.shoulder, rig.armRight.elbow
 end
 
--- Add only valid entities: Starfall trace filters reject removed entities.
+-- Trace filters must contain only valid entities.
 local function buildFilter(includeOwner)
     local list, seen = {}, {}
     local function add(e, depth)
@@ -299,20 +291,14 @@ local function buildFilter(includeOwner)
         local prior = seen[e]
         if prior and prior >= depth then return end
         seen[e] = depth
-        -- Starfall holograms are SOLID_NONE. Traverse their children to find
-        -- attached props, but do not send non-solid bones to every trace.
         if not prior and not rig.holoLookup[e] then list[#list + 1] = e end
         if depth > 0 then
             for _, child in ipairs(e:getChildren()) do add(child, depth - 1) end
         end
     end
     add(chip(), 0)
-    -- The full skeleton is parented beneath Base, at most a few levels deep.
-    -- A single traversal also finds props parented to the exported bones.
     add(rig.parts.Base, 12)
     for _, e in pairs(rig.parts) do add(e, 4) end
-    -- Weld-connected props are part of the contraption, not terrain.
-    -- Do not filter the world, or the owner in the weapon safety trace.
     for _, e in ipairs(rig.welded or {}) do
         if valid(e) and e:getClass() ~= "worldspawn" and e ~= owner() then add(e, 2) end
     end
@@ -320,11 +306,9 @@ local function buildFilter(includeOwner)
     return list
 end
 
--- Direct translation of the original two-segment rotation convention.
+-- Holograms have no physics object: transform positions, not vectors.
 local function ik(leg, target)
     local hipA, hipB = leg.root, leg.upper
-    -- On the server Entity:worldToLocalVector uses a physics object. Holograms
-    -- do not have one, so convert positions and subtract instead.
     local axis = rig.body:worldToLocal(target) - rig.body:worldToLocal(hipA:getPos())
     hipA:setAngles(rig.body:localToWorldAngles(Angle(0, 0, deg(math.atan2(axis.z, axis.y)) + 90)))
     local axis2 = hipA:worldToLocal(target) - hipA:worldToLocal(hipB:getPos())
@@ -335,8 +319,6 @@ local function ik(leg, target)
     leg.lower:setAngles(hipB:localToWorldAngles(Angle(deg(math.acos(kneeArg)) + 180, 0, 0)))
 end
 
--- The base stays frozen while controlled, so there is no hover spring or bounce.
--- PhysObj:setPos/setAngles interpolate clientside, unlike Entity:setPos.
 local function moveBase(pos, yaw)
     local phys = rig.parts.Base:getPhysicsObject()
     if not phys:isValid() then error("Base has no physics object") end
@@ -344,12 +326,16 @@ local function moveBase(pos, yaw)
     phys:setAngles(Angle(0, yaw, 0))
 end
 
-local function safeFireFrom(h, aim, filter)
+-- Sight ignores entities; the separate safety ray must still detect the owner.
+local function ownerSafetyFilter(e)
+    return valid(e) and (e == owner() or e:getClass() == "worldspawn")
+end
+local function safeFireFrom(h, aim)
     if not valid(h) then return false end
     if not C.muzzleOwnerSafety then return true end
     local origin = h:getPos()
     if (aim - origin):getLength() < 1 then return false end
-    local hit = trace.line(origin, aim, filter)
+    local hit = trace.line(origin, aim, ownerSafetyFilter)
     return not hit.StartSolid and hit.Entity ~= owner()
 end
 
@@ -372,8 +358,7 @@ local function standingAt(x, y, referenceZ, groundFilter)
     return Vector(x, y, z + C.standHeight - C.offset.z)
 end
 
--- Only the controlled Base is solid. Each flight step is swept with the same
--- collision hull as ground navigation, including the owner and other props.
+-- Sweep the Base hull for every flight step; hover if no landing is found.
 local function flightStep(pos, target, playerPos, dt, now, groundFilter, collisionFilter)
     local f = rig.flight
     local floorTrace = trace.line(pos, pos - Vector(0, 0, C.groundProbe + C.flightMaxRise), groundFilter)
@@ -411,15 +396,12 @@ local function flightStep(pos, target, playerPos, dt, now, groundFilter, collisi
     else
         f.blockedSince = nil
     end
-    -- Land only on a reachable surface at the owner's height (or while
-    -- aborting). With no ground below, hover instead of blindly descending.
     local landed = floorStand and math.abs(newPos.z - floorStand) < 1
         and (f.aborting or math.abs(playerPos.z - floorZ) <= C.maxStep)
-    return newPos, moved, landed, blocked
+    return newPos, moved, landed
 end
 
--- Fixed stance in the body frame: both feet rotate with the pelvis rather
--- than lagging in world space. Both legs maintain a consistent stance during gliding.
+-- Lean the pelvis while keeping independently probed foot targets level.
 local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
     local blend = clamp(dt * C.glideSmooth, 0, 1)
     if reset then rig.glideVelocity = Vector(0, 0, 0) end
@@ -430,31 +412,23 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
     local amount = clamp(rig.glideVelocity:getLength() / C.maxSpeed, 0, 1)
     rig.glidePhase = (rig.glidePhase or 0) + dt*(1.8 + amount*2)
     local sway = math.sin(rig.glidePhase)*C.glideSway*amount
-    -- Lean the pelvis and its legs into the actual direction of travel;
-    -- the physical Base remains level, and foot IK still follows the ground.
     rig.legPitch = (rig.legPitch or 0) + (forward*C.legLean - (rig.legPitch or 0))*blend
     rig.legRoll = (rig.legRoll or 0) + (-side*C.legLean - (rig.legRoll or 0))*blend
     local crouch = 3*amount
     if reset or not rig.sentLegPitch or math.abs(rig.legPitch - rig.sentLegPitch) > 0.05
         or math.abs(rig.legRoll - rig.sentLegRoll) > 0.05
         or math.abs(crouch - rig.sentLegCrouch) > 0.05 then
-        -- A slight crouch keeps the raised hip within foot reach on side lean.
         body:setPos(b:localToWorld(C.offset - Vector(0, 0, crouch)))
         body:setAngles(b:localToWorldAngles(Angle(rig.legPitch, 0, rig.legRoll)))
         rig.sentLegPitch, rig.sentLegRoll, rig.sentLegCrouch = rig.legPitch, rig.legRoll, crouch
     end
-    -- Both feet stay near the ground. The small opposite fore/aft shifts
-    -- animate the legs during skating without a walking or hopping cycle.
     rig.feetSettling = false
     local function slideFoot(leg, sign)
-        -- Keep the skate targets in the level Base frame while the pelvis
-        -- leans above them, so leaning does not slide the feet excessively.
         local p = b:localToWorld(C.offset + Vector(C.kneeForward - forward*C.glideTrail + sway*sign,
             sign*C.stanceWidth - side*C.glideTrail*0.5, -C.height))
         local hipPos = leg.upper:getPos()
         local probeMoved = leg.lastProbePos and horiz(p - leg.lastProbePos):getLength() > 0.1
         if not rig.flight and (reset or not leg.nextFloor or now + 0.0001 >= leg.nextFloor or probeMoved) then
-            -- Start above reachable foot surfaces, including raised ledges.
             local sample = Vector(p.x, p.y, hipPos.z + C.thigh + C.shin + 2 - 100)
             leg.floorZ = floorAt(sample, groundFilter)
             leg.nextFloor, leg.lastProbePos = now + C.footProbeInterval, p
@@ -464,8 +438,6 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
         if reset or not leg.footZ then
             leg.footZ = goalZ
         elseif floorZ then
-            -- Rise immediately to avoid penetrating a new step; lower smoothly
-            -- after descending. Never pull the foot below a detected floor.
             leg.footZ = math.max(goalZ, math.approach(leg.footZ, goalZ, C.footDropSpeed*dt))
         else
             leg.footZ = math.approach(leg.footZ, goalZ, C.footDropSpeed*dt)
@@ -475,8 +447,6 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
         local reach = p - hipPos
         local maxReach = C.thigh + C.shin - 0.5
         if reach:getLength() > maxReach then
-            -- Keep XY and choose the closest reachable height. On a deep drop
-            -- the foot can float, but must not be pushed below the floor.
             local horizontal = horiz(reach)
             if horizontal:getLength() >= maxReach then
                 horizontal = norm(horizontal)*(maxReach - 0.1)
@@ -485,8 +455,6 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
             local vertical = math.sqrt(math.max(0, maxReach*maxReach - horizontal:dot(horizontal)))
             p = Vector(p.x, p.y, clamp(p.z, hipPos.z - vertical, hipPos.z + vertical))
         end
-        -- A stationary mech still checks the terrain, but avoids redundant IK
-        -- and networked joint writes when the local foot target is unchanged.
         local localTarget = body:worldToLocal(p)
         if reset or not leg.lastLocalTarget or (localTarget - leg.lastLocalTarget):getLength() > 0.03 then
             ik(leg, p)
@@ -507,8 +475,6 @@ local function switchWaypoint(playerPos, forward, right, side, direction)
     return playerPos + forward*(direction*depth) + right*(side*lateral)
 end
 
--- Find a safe two-stage passage in front of or behind the owner. It stays
--- outside the keep-away circle and is collision-checked, not a direct crossing.
 local function startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter)
     if rig.switch or rig.evading then return false end
     local oldSide, newSide = rig.side, -rig.side
@@ -535,8 +501,6 @@ local function startSideSwitch(now, pos, playerPos, forward, right, groundFilter
     return true
 end
 
--- One destination per update, tested for ground, other actors and props.
--- Recovery also rejects the current position so it cannot "teleport" in place.
 local function teleportCandidate(ply, current, recovering, groundFilter, collisionFilter, now)
     if now < (rig.nextTeleport or 0) then return nil end
     local right = Angle(0, rig.formationHeading, 0):getRight() * rig.side
@@ -555,23 +519,13 @@ local function teleportCandidate(ply, current, recovering, groundFilter, collisi
     return nil
 end
 
--- The sight ray ignores the owner, vehicles and props (including a seat
--- enclosing the eye). World geometry, map brushes and other actors still hit.
--- Navigation, foot probes and the owner-safety ray keep their own filters.
-local function aimTraceFilter(e)
-    if not valid(e) or e == owner() then return false end
-    local class = e:getClass()
-    return class == "worldspawn" or string.sub(class, 1, 5) == "func_"
-        or e:isPlayer() or e:isNPC() or e:isNextBot()
-end
+local function aimTraceFilter(e) return valid(e) and e:getClass() == "worldspawn" end
 
--- Sample the owner's aim once for both body orientation and the guns.
-local function sampleAim(ply, eye, requested, now)
+local function sampleAim(start, eye, requested, now)
     local viewChanged = requested and rig.aimEye and
         (math.abs(math.angleDifference(eye.y, rig.aimEye.y)) > 2 or
          math.abs(math.angleDifference(eye.p, rig.aimEye.p)) > 2)
     if not rig.nextAim or now >= rig.nextAim or requested ~= rig.aimRequested or viewChanged then
-        local start = ply:getEyePos()
         local tr = trace.line(start, start + eye:getForward()*C.aimRange, aimTraceFilter)
         rig.aim, rig.aimRequested, rig.aimEye = tr.HitPos, requested, eye
         rig.nextAim = now + (requested and 0.05 or 0.2)
@@ -580,15 +534,11 @@ local function sampleAim(ply, eye, requested, now)
     return rig.aim
 end
 
--- The upper body has its own joint; the pelvis and gliding legs remain upright.
--- Small idle/velocity motions add life without introducing a walking cycle.
 local function updateTorso(b, aim, requested, realVelocity, now)
     if rig.nextTorsoPose and now + 0.0001 < rig.nextTorsoPose then return end
     local dt = clamp(now - (rig.lastTorsoPose or (now - 0.05)), 0, 0.2)
     rig.lastTorsoPose, rig.nextTorsoPose = now, now + C.armPoseInterval
     local baseAngles = b:getAngles()
-    -- Physics samples can alternate between zero and a larger displacement;
-    -- filter them before they influence the torso and attached arms.
     rig.torsoVelocity = math.lerpVector(clamp(dt*6, 0, 1),
         rig.torsoVelocity or Vector(0, 0, 0), horiz(realVelocity))
     local speedForward = clamp(rig.torsoVelocity:dot(baseAngles:getForward()) / C.maxSpeed, -1, 1)
@@ -603,9 +553,6 @@ local function updateTorso(b, aim, requested, realVelocity, now)
         if delta:getLength() > 1 then
             local target = delta:getAngle()
             local relativeYaw = math.angleDifference(target.y, baseAngles.y)
-            -- Keep the torso mostly upright even for a skyward target. A large
-            -- backward tilt carries the attached shoulders behind the body;
-            -- the guns have independent pitch and still aim at the target.
             pitch = pitch*(1-weight) + clamp(target.p, -C.torsoPitchUp, C.torsoPitchDown)*weight
             yaw = yaw*(1-weight) + clamp(relativeYaw, -C.torsoYawLimit, C.torsoYawLimit)*weight
             roll = roll*(1-weight)
@@ -624,7 +571,8 @@ local function updateTorso(b, aim, requested, realVelocity, now)
     end
 end
 
-local function updateArms(b, requested, aim, collisionFilter, blocked, now)
+-- Smooth the arm axis toward the aim and require alignment before firing.
+local function updateArms(b, requested, aim, blocked, now)
     if blocked then requested = false end
     local switched = requested ~= rig.armRequested
     local doPose = not rig.nextArmPose or now + 0.0001 >= rig.nextArmPose or switched or blocked
@@ -633,8 +581,6 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
         rig.lastArmPose, rig.armRequested = now, requested
         rig.armBlend = math.approach(rig.armBlend, requested and 1 or 0, poseDt / C.armRaiseTime)
         rig.nextArmPose = now + ((requested or rig.armBlend > 0) and C.armPoseInterval or 0.2)
-        -- All arm servo state is torso-local. Parent movement then carries the
-        -- arms coherently instead of the world-space filter fighting the base.
         local torso = rig.torso
         local localAim = torso:worldToLocal(aim)
         local aimDelta = aim - torso:getPos()
@@ -642,8 +588,6 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
         rig.shoulderLift = math.approach(rig.shoulderLift or 0, targetLift, 3*poseDt)
         local lift = rig.shoulderLift
         local function aimGun(h, arm, sign)
-            -- Move raised shoulders slightly forward to compensate for torso
-            -- tilt, so skyward arms do not end up behind the body.
             local shoulder = Vector((6 + C.armShoulderLiftForward*lift)*rig.armBlend,
                 sign*(55 + 2*rig.armBlend), 20 + 6*rig.armBlend)
             local down = Vector(0, 0, -1)
@@ -651,17 +595,12 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             local restSpan = (down + rest:getForward())*C.armLength
             local targetSpan = localAim - shoulder
             if targetSpan:getLength() < 1 then targetSpan = restSpan end
-            -- Point the shoulder-to-hand axis at the same target as the gun,
-            -- including steep vertical and side aims, instead of clamping the
-            -- hand down while only rotating the barrel.
             local wanted = math.lerpAngle(rig.armBlend, restSpan:getAngle(), targetSpan:getAngle())
             if switched and requested and valid(arm.shoulder) then
                 local current = torso:worldToLocal(h:getPos()) - torso:worldToLocal(arm.shoulder:getPos())
                 if current:getLength() > 1 then arm.poseAngle = current:getAngle() end
                 arm.gunAngle = torso:worldToLocalAngles(h:getAngles())
             elseif requested and arm.worldDirection then
-                -- Account for torso rotation since the last pose before
-                -- smoothing. Translations do not affect this direction.
                 local current = torso:worldToLocal(torso:getPos() + arm.worldDirection)
                 if current:getLength() > 0.5 then arm.poseAngle = current:getAngle() end
             end
@@ -743,12 +682,10 @@ local function updateArms(b, requested, aim, collisionFilter, blocked, now)
             and armDirection:dot(norm(shoulderAim)) > 0.985
             and h:getAngles():getForward():dot(gunDirection) > 0.985
     end
-    -- Arms update at a reduced rate. Do not fire between updates if the body
-    -- has already turned away from the barrel's last computed direction.
     local leftReady = gunReady(rig.gunLeft, rig.armLeft)
     local rightReady = gunReady(rig.gunRight, rig.armRight)
-    local fl = leftReady and safeFireFrom(rig.gunLeft, aim, collisionFilter)
-    local fr = rightReady and safeFireFrom(rig.gunRight, aim, collisionFilter)
+    local fl = leftReady and safeFireFrom(rig.gunLeft, aim)
+    local fr = rightReady and safeFireFrom(rig.gunRight, aim)
     setNormal("Aimed", (leftReady and rightReady) and 1 or 0)
     setNormal("FireLeft", fl and 1 or 0)
     setNormal("FireRight", fr and 1 or 0)
@@ -842,8 +779,6 @@ local function update()
         return
     end
     if (wire.ports.EditMode or 0) ~= 0 then
-        -- Keep the existing skeleton and pose; never follow, teleport, turn,
-        -- animate, wake a held prop or fire while editing.
         rig.editing, rig.placed, rig.speed, rig.flight = true, false, 0, nil
         rig.sampleTime, rig.lastProgress, rig.previousPos = now, now, nil
         rig.switch, rig.recoverRequested, rig.progressGoal = nil, false, nil
@@ -887,8 +822,6 @@ local function update()
         rig.welded = b:getAllConstrained({Weld = true})
         rig.nextWeldScan = now + 1
     end
-    -- Child/constraint discovery is expensive. Rebuild periodically, but
-    -- prune removed entities every tick before using the arrays in a trace.
     if not rig.filterUntil or now >= rig.filterUntil then
         rig.groundFilter, rig.collisionFilter = buildFilter(true), buildFilter(false)
         rig.filterUntil = now + C.filterInterval
@@ -907,12 +840,14 @@ local function update()
     local playerPos = ply:getPos()
     local relative = horiz(pos - playerPos)
     local distance = relative:getLength()
-    local eyeAngles = ply:getEyeAngles()
+    local eyePos, eyeAngles = ply:getEyePos(), ply:getEyeAngles()
+    local usingCamera = now - cameraTime < 0.3 and cameraPos and cameraAng
+        and (cameraPos - eyePos):getLength() <= 2048 and true or false
+    if rig.usingCamera ~= usingCamera then rig.nextAim = nil end
+    rig.usingCamera = usingCamera
+    if usingCamera then eyePos, eyeAngles = cameraPos, cameraAng end
     local eyeYaw = eyeAngles.y
     if not rig.formationHeading then rig.formationHeading = eyeYaw end
-    -- Do not swap left/right on backwards movement or brief mouse flicks.
-    -- A stationary player's sustained new view updates the flank only after a
-    -- delay; the mech's own facing still tracks the view immediately nearby.
     if not rig.stableView or math.abs(math.angleDifference(eyeYaw, rig.stableView)) > 12 then
         rig.stableView, rig.stableViewSince = eyeYaw, now
     end
@@ -963,7 +898,6 @@ local function update()
         rig.teleportIndex = 0
     end
 
-    -- Settle at E2's standing height only if the volume and upward sweep are clear.
     if not rig.placed then
         local stand = standingAt(pos.x, pos.y, pos.z, groundFilter)
         if stand and hullClear(stand, stand, collisionFilter) and hullClear(pos, stand, collisionFilter) then
@@ -975,8 +909,6 @@ local function update()
     local realDelta = rig.previousPos and horiz(pos - rig.previousPos) or Vector(0, 0, 0)
     if resetFeet then realDelta = Vector(0, 0, 0) end
     rig.previousPos = pos
-    -- Refresh the central ground trace less often while genuinely stationary;
-    -- moving steps and teleports still validate their destination separately.
     if resetFeet or not rig.groundSamplePos or now >= (rig.nextGroundSample or 0)
         or (pos - rig.groundSamplePos):getLength() > 1 then
         rig.groundSample, rig.groundSamplePos = floorAt(pos, groundFilter), pos
@@ -992,7 +924,6 @@ local function update()
     end
 
     local home = flankPoint(playerPos, forward, right, rig.side)
-    -- If the intended flank is inside a wall, change sides before reaching it.
     if grounded and not rig.flight and rig.nearOwner and not rig.evading and not rig.switch and not teleported
         and now >= (rig.nextFlankProbe or 0) then
         rig.nextFlankProbe = now + 0.5
@@ -1009,8 +940,6 @@ local function update()
             rig.slotBlockedSince = nil
         end
     end
-    -- Only change sides once the mech has settled near its flank. Each switch
-    -- has two waypoints around the player, not a line through their body.
     if grounded and not rig.flight and rig.nearOwner and not rig.evading and not rig.switch and not teleported
         and now >= rig.nextSideSwitch and horiz(home - pos):getLength() < C.positionResume then
         if startSideSwitch(now, pos, playerPos, forward, right, groundFilter, collisionFilter) then
@@ -1048,9 +977,6 @@ local function update()
     setVector("TargetPos", target)
     local goalDelta = horiz(target - pos)
     local goalDistance = goalDelta:getLength()
-    -- Use normal ground navigation first. If a nearby owner is on another
-    -- level and we cannot make horizontal progress, try a bounded flight.
-    -- Descending to a lower owner uses the same swept-hull checks.
     local separatedLevel = not rig.flight and grounded and groundZ and not teleported
         and distance < C.flightRadius and math.abs(playerPos.z - groundZ) > C.flightStartHeight
         and now >= (rig.nextFlight or 0)
@@ -1072,8 +998,6 @@ local function update()
         rig.flightWaitGoal, rig.flightWaitSince, rig.flightLevelSince = nil, nil, nil
     end
     if rig.flight then grounded, rig.unplacedSince = false, nil end
-    -- A destination may be occupied for a long time. Do not latch recovery
-    -- forever if the local path has opened again while looking for a teleport.
     if rig.recoverRequested and not tooFar and grounded and rig.recoverSince
         and now - rig.recoverSince >= 3 and goalDistance > C.positionResume then
         local probe = pos + norm(goalDelta)*math.min(C.avoidProbe, goalDistance)
@@ -1087,10 +1011,7 @@ local function update()
             rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
         end
     end
-    -- Independent stillness watchdog: do not rely on the path planner's
-    -- 'moving' flag or its moving goal. Wake the frozen physics object first;
-    -- if the base still does not move, use the existing collision-checked
-    -- recovery search. Never wake or teleport a held Base or an idle mech.
+    -- Independent watchdog recovers a stuck Base even if navigation stalls.
     local needsMotion = rig.evading or rig.switch or goalDistance > C.positionResume or not grounded
     if not needsMotion or teleported or rig.flight then
         rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
@@ -1099,8 +1020,6 @@ local function update()
     elseif not rig.recoverRequested and not tooFar then
         local stillFor = now - (rig.stillSince or now)
         if stillFor >= C.stillTimeout and not rig.stillWoken then
-            -- setFrozen(true) calls EnableMotion(false) AND Wake in Starfall.
-            -- It never unfreezes the prop or bypasses the collision checks.
             b:setFrozen(true)
             b:getPhysicsObject():setVelocity(Vector(0, 0, 0))
             rig.stillWoken, rig.avoidDir, rig.avoidUntil, rig.moveDir = true, nil, 0, nil
@@ -1110,14 +1029,11 @@ local function update()
         end
     end
     if rig.evading or rig.switch or goalDistance > C.positionResume then rig.following = true end
-    -- The stop distance is an exact movement clamp: include it in the
-    -- completion test or the watchdog mistakes a normal stop for a deadlock.
     if not rig.evading and not rig.switch and goalDistance <= C.positionStop + 0.5 then rig.following = false end
     local travel, moving = Vector(0, 0, 0), false
     if rig.flight and not teleported then
-        local nextPos, didMove, landed, blocked = flightStep(pos, target, playerPos, dt, now, groundFilter, collisionFilter)
-        travel, pos, moving = nextPos - pos, nextPos, didMove
-        rig.flight.blocked = blocked
+        local nextPos, didMove, landed = flightStep(pos, target, playerPos, dt, now, groundFilter, collisionFilter)
+        pos, moving = nextPos, didMove
         rig.speed, rig.moveDir, rig.nextNavProbe = 0, nil, nil
         if landed then
             rig.flight, rig.nextFlight, rig.unplacedSince = nil, now + 3, nil
@@ -1163,8 +1079,6 @@ local function update()
         else
             dir = rig.navDir
         end
-        -- The expensive long probe is cached, but every actual step still has
-        -- its own ground, owner-distance and swept-hull collision checks.
         if not dir:isZero() then
             local blended = norm(math.lerpVector(clamp(dt*C.directionSmooth, 0, 1), rig.moveDir or dir, dir))
             if not blended:isZero() then dir = blended end
@@ -1189,15 +1103,10 @@ local function update()
             if not dir:isZero() then rig.nextNavProbe, rig.moveDir = nil, nil end
         end
 
-        -- Detect lack of progress to the actual goal, even if local avoidance
-        -- makes tiny oscillating movements. Switching goals does not reset the
-        -- independent recovery clock; traversing a waypoint does.
         if not rig.lastProgress then rig.lastProgress = now end
         if not rig.progressGoal or horiz(target - rig.progressGoal):getLength() > C.progressGoalChange then
             rig.progressGoal, rig.netProgress = target, 0
         end
-        -- Observe real displacement on the next tick, not just a requested
-        -- physics position. Signed progress rejects back-and-forth dithering.
         rig.netProgress = clamp((rig.netProgress or 0) + realDelta:dot(norm(goalDelta)),
             -C.progressDistance, C.progressDistance)
         if rig.netProgress >= C.progressDistance then
@@ -1214,10 +1123,8 @@ local function update()
         rig.speed, rig.moveDir, rig.nextNavProbe = 0, nil, nil
         if not rig.following then rig.progressGoal, rig.lastProgress = nil, now end
     end
-    -- During firing, face the AIM POINT from the mech (not just the owner's
-    -- view yaw): looking at the ground or sideways needs a different heading.
     local requested = not teleported and ((keyDown and now - keyTime < 0.35) or wire.ports.FireCommand ~= 0)
-    local aim = sampleAim(ply, eyeAngles, requested, now)
+    local aim = sampleAim(eyePos, eyeAngles, requested, now)
     local faceYaw = nil
     local aimDelta = horiz(aim - pos)
     if requested and aimDelta:getLength() > 2 then faceYaw = aimDelta:getAngle().y
@@ -1242,7 +1149,7 @@ local function update()
     end
     updateStage = "torso and arms"
     updateTorso(b, aim, requested, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), now)
-    updateArms(b, requested, aim, collisionFilter, teleported, now)
+    updateArms(b, requested, aim, teleported, now)
     setNormal("Active", 1)
     setNormal("Grounded", grounded and 1 or 0)
     setNormal("Moving", moving and 1 or 0)
@@ -1271,9 +1178,6 @@ timer.create("mech_update", 0.04, 0, function()
     if now < nextUpdateAttempt then return end
     local ok, err = pcall(update)
     if not ok then
-        -- Do not rebuild a complete rig on every transient update error.
-        -- Stop firing immediately and retry the SAME rig after a short pause.
-        -- Partial builds cannot safely resume, so only those are cleaned up.
         if rig and rig.building then
             pcall(cleanup)
             failed, failedUntil = true, now + 10

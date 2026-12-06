@@ -10,7 +10,8 @@ Enable is optional; Disable=1 stops. EditMode=1 pauses control and fire; set 0 t
 Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
 Without camera permission, aim falls back to the server player eye view.
-Sight ignores entities, not world. Weapons can still hit props; safety is approximate.
+Sight and individual foot probes ignore entities, including props; base ground traces do not.
+Weapons can still hit props; safety is approximate.
 Optional ENTITY parts attach to invisible Bone* outputs; gun and arm parts face +X.
 HideBones is retained for Wire compatibility; bones are always invisible.
 Shoulders stay attached to the torso; arm bones pitch only, while guns track the target.
@@ -326,6 +327,9 @@ local function safeFireFrom(h, aim)
     return not hit.StartSolid and hit.Entity ~= owner()
 end
 
+-- Foot and sight traces ignore all entities, including the mech's hitbox.
+local function worldTraceFilter(e) return valid(e) and e:getClass() == "worldspawn" end
+
 local function floorAt(point, filter)
     local start = point + Vector(0, 0, 100)
     local tr = trace.line(start, point - Vector(0, 0, C.groundProbe), filter)
@@ -346,7 +350,7 @@ local function standingAt(x, y, referenceZ, groundFilter)
 end
 
 -- Lean the pelvis while keeping independently probed foot targets level.
-local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
+local function updateGlide(b, body, dt, velocity, reset, now)
     local blend = clamp(dt * C.glideSmooth, 0, 1)
     if reset then rig.glideVelocity = Vector(0, 0, 0) end
     rig.glideVelocity = math.lerpVector(blend, rig.glideVelocity, horiz(velocity))
@@ -374,7 +378,7 @@ local function updateGlide(b, body, dt, velocity, groundFilter, reset, now)
         local probeMoved = leg.lastProbePos and horiz(p - leg.lastProbePos):getLength() > 0.1
         if reset or not leg.nextFloor or now + 0.0001 >= leg.nextFloor or probeMoved then
             local sample = Vector(p.x, p.y, hipPos.z + C.thigh + C.shin + 2 - 100)
-            leg.floorZ = floorAt(sample, groundFilter)
+            leg.floorZ = floorAt(sample, worldTraceFilter)
             leg.nextFloor, leg.lastProbePos = now + C.footProbeInterval, p
         end
         local floorZ = leg.floorZ
@@ -463,14 +467,12 @@ local function teleportCandidate(ply, current, recovering, groundFilter, collisi
     return nil
 end
 
-local function aimTraceFilter(e) return valid(e) and e:getClass() == "worldspawn" end
-
 local function sampleAim(start, eye, requested, now)
     local viewChanged = requested and rig.aimEye and
         (math.abs(math.angleDifference(eye.y, rig.aimEye.y)) > 2 or
          math.abs(math.angleDifference(eye.p, rig.aimEye.p)) > 2)
     if not rig.nextAim or now >= rig.nextAim or requested ~= rig.aimRequested or viewChanged then
-        local tr = trace.line(start, start + eye:getForward()*C.aimRange, aimTraceFilter)
+        local tr = trace.line(start, start + eye:getForward()*C.aimRange, worldTraceFilter)
         rig.aim, rig.aimRequested, rig.aimEye = tr.HitPos, requested, eye
         rig.nextAim = now + (requested and 0.05 or 0.2)
         setVector("AimPos", rig.aim)
@@ -1042,7 +1044,7 @@ local function update()
     local terrainDue = not rig.nextLegTerrain or now + 0.0001 >= rig.nextLegTerrain
     if resetFeet or not rig.lastLegPose or terrainDue or (poseChanged and now + 0.0001 >= rig.lastLegPose + C.legPoseInterval) then
         local legDt = clamp(now - (rig.lastLegPose or (now - dt)), 0, 0.2)
-        updateGlide(b, body, legDt, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), groundFilter, resetFeet, now)
+        updateGlide(b, body, legDt, dt > 0 and realDelta*(1/dt) or Vector(0, 0, 0), resetFeet, now)
         rig.lastLegPose, rig.legPosePos, rig.legPoseYaw = now, actualPos, actualYaw
         if terrainDue or resetFeet then rig.nextLegTerrain = now + C.footProbeInterval end
     end

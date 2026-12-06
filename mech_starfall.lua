@@ -6,6 +6,7 @@
 --[[
 Save a dupe first. https://thegrb93.github.io/StarfallEx/
 Wire a physics prop to Base via Create Entity; it must not be parented or welded to world.
+The chip may be parented to a Wire Explosive attached to Base; its hitbox is ignored by navigation.
 Enable is optional; Disable=1 stops. EditMode=1 pauses control and fire; set 0 to resume.
 Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
@@ -285,6 +286,17 @@ local function buildFilter(includeOwner)
         end
     end
     add(chip(), 0)
+    -- The processor can be parented through a Wire Explosive hitbox. Include
+    -- that ancestor and its children even if it is not found from Base.
+    local ancestor = chip():getParent()
+    for _ = 1, 16 do
+        if not valid(ancestor) or ancestor:isPlayer() then break end
+        local class = ancestor:getClass()
+        if class == "worldspawn" then break end
+        if class == "gmod_wire_explosive" or class == "gmod_wire_simple_explosive" then add(ancestor, 12) end
+        if ancestor == rig.parts.Base then break end
+        ancestor = ancestor:getParent()
+    end
     add(rig.parts.Base, 12)
     for _, e in pairs(rig.parts) do add(e, 4) end
     for _, e in ipairs(rig.welded or {}) do
@@ -751,6 +763,15 @@ local function update()
     local dt = clamp(now - rig.sampleTime, 0, 0.1)
     rig.sampleTime = now
     updateStage = "collision filters"
+    local chipParent = chip():getParent()
+    if not valid(chipParent) then chipParent = nil end
+    local carrierParent = chipParent and chipParent:getParent() or nil
+    if not valid(carrierParent) then carrierParent = nil end
+    if chipParent ~= rig.filterChipParent or carrierParent ~= rig.filterCarrierParent then
+        rig.filterChipParent, rig.filterCarrierParent = chipParent, carrierParent
+        rig.filterUntil, rig.nextWeldScan, rig.nextNavProbe = nil, nil, nil
+        rig.avoidDir, rig.avoidUntil = nil, nil
+    end
     if not rig.nextWeldScan or now >= rig.nextWeldScan then
         rig.welded = b:getAllConstrained({Weld = true})
         rig.nextWeldScan = now + 1
@@ -1030,7 +1051,8 @@ local function update()
     local aimDelta = horiz(aim - pos)
     if requested and aimDelta:getLength() > 2 then faceYaw = aimDelta:getAngle().y
     elseif rig.nearOwner then faceYaw = eyeYaw
-    elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y end
+    elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y
+    else faceYaw = eyeYaw end
     if faceYaw then yaw = math.approachAngle(yaw, faceYaw - C.forwardYawOffset, C.turnSpeed*dt) end
     if moving or (faceYaw and math.abs(math.angleDifference(yaw, b:getAngles().y)) > 0.01) then
         moveBase(pos, yaw)

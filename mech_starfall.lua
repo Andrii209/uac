@@ -272,6 +272,39 @@ local function setup(p)
     wire.ports.BoneRUpperArm, wire.ports.BoneRForearm = rig.armRight.upper, rig.armRight.forearm
 end
 
+-- Collect explosives carrying this processor without modifying their parenting.
+local function chipExplosives()
+    local found, ancestor = {}, chip():getParent()
+    for _ = 1, 16 do
+        if not valid(ancestor) or ancestor:isPlayer() then break end
+        local class = ancestor:getClass()
+        if class == "worldspawn" then break end
+        if class == "gmod_wire_explosive" or class == "gmod_wire_simple_explosive" then
+            found[#found + 1] = ancestor
+        end
+        if ancestor == rig.parts.Base then break end
+        ancestor = ancestor:getParent()
+    end
+    return found
+end
+
+-- Welds connected through a parented explosive may not be reachable from Base.
+local function scanWelds(base)
+    local welded, seen = base:getAllConstrained({Weld = true}), {}
+    for _, e in ipairs(welded) do seen[e] = true end
+    for _, explosive in ipairs(chipExplosives()) do
+        if not seen[explosive] then
+            for _, e in ipairs(explosive:getAllConstrained({Weld = true})) do
+                if not seen[e] then
+                    seen[e] = true
+                    welded[#welded + 1] = e
+                end
+            end
+        end
+    end
+    return welded
+end
+
 -- Trace filters must contain only valid entities.
 local function buildFilter(includeOwner)
     local list, seen = {}, {}
@@ -286,17 +319,8 @@ local function buildFilter(includeOwner)
         end
     end
     add(chip(), 0)
-    -- The processor can be parented through a Wire Explosive hitbox. Include
-    -- that ancestor and its children even if it is not found from Base.
-    local ancestor = chip():getParent()
-    for _ = 1, 16 do
-        if not valid(ancestor) or ancestor:isPlayer() then break end
-        local class = ancestor:getClass()
-        if class == "worldspawn" then break end
-        if class == "gmod_wire_explosive" or class == "gmod_wire_simple_explosive" then add(ancestor, 12) end
-        if ancestor == rig.parts.Base then break end
-        ancestor = ancestor:getParent()
-    end
+    -- Include the chip's explosive ancestors even if Base's child scan misses them.
+    for _, explosive in ipairs(chipExplosives()) do add(explosive, 12) end
     add(rig.parts.Base, 12)
     for _, e in pairs(rig.parts) do add(e, 4) end
     for _, e in ipairs(rig.welded or {}) do
@@ -342,22 +366,34 @@ end
 -- Foot and sight traces ignore all entities, including the mech's hitbox.
 local function worldTraceFilter(e) return valid(e) and e:getClass() == "worldspawn" end
 
+local function traceEntity(tr)
+    local e = tr.Entity
+    if not valid(e) then return "world or unknown" end
+    return e:getClass() .. " #" .. e:entIndex()
+end
+
 local function floorAt(point, filter)
     local start = point + Vector(0, 0, 100)
     local tr = trace.line(start, point - Vector(0, 0, C.groundProbe), filter)
-    if not tr.Hit or tr.StartSolid or tr.HitNormal.z < C.maxSlope then return nil end
-    if valid(tr.Entity) and tr.Entity:isPlayer() then return nil end
+    if tr.StartSolid then return nil, "ground trace inside " .. traceEntity(tr) end
+    if not tr.Hit then return nil, "no ground at probe" end
+    if tr.HitNormal.z < C.maxSlope then return nil, "slope too steep" end
+    if valid(tr.Entity) and tr.Entity:isPlayer() then return nil, "player under ground probe" end
     return tr.HitPos.z
 end
 
 local function hullClear(start, finish, filter)
     local tr = trace.hull(start, finish, rig.hullMin, rig.hullMax, filter)
-    return not tr.Hit and not tr.StartSolid
+    return not tr.Hit and not tr.StartSolid, tr
+end
+
+local function hullReason(tr)
+    return (tr.StartSolid and "inside " or "obstacle ") .. traceEntity(tr)
 end
 
 local function standingAt(x, y, referenceZ, groundFilter)
-    local z = floorAt(Vector(x, y, referenceZ), groundFilter)
-    if not z then return nil end
+    local z, reason = floorAt(Vector(x, y, referenceZ), groundFilter)
+    if not z then return nil, reason end
     return Vector(x, y, z + C.standHeight - C.offset.z)
 end
 
@@ -770,10 +806,10 @@ local function update()
     if chipParent ~= rig.filterChipParent or carrierParent ~= rig.filterCarrierParent then
         rig.filterChipParent, rig.filterCarrierParent = chipParent, carrierParent
         rig.filterUntil, rig.nextWeldScan, rig.nextNavProbe = nil, nil, nil
-        rig.avoidDir, rig.avoidUntil = nil, nil
+        rig.avoidDir, rig.avoidUntil, rig.navReason = nil, nil, nil
     end
     if not rig.nextWeldScan or now >= rig.nextWeldScan then
-        rig.welded = b:getAllConstrained({Weld = true})
+        rig.welded = scanWelds(b)
         rig.nextWeldScan = now + 1
     end
     if not rig.filterUntil or now >= rig.filterUntil then
@@ -971,21 +1007,35 @@ local function update()
             if distance < C.keepAway then return newDistance >= distance - 0.01 end
             return newDistance >= C.keepAway
         end
-        local function clearDirection(d)
+        local function clearDirection(d, report)
             local point = pos + d*C.avoidProbe
-            local candidate = standingAt(point.x, point.y, pos.z, groundFilter)
-            return candidate and math.abs(candidate.z - pos.z) <= C.maxStep
-                and respectsOwner(candidate) and hullClear(pos, candidate, collisionFilter)
+            local candidate, reason = standingAt(point.x, point.y, pos.z, groundFilter)
+            if not candidate then
+                if report then rig.navReason = reason or "no ground at probe" end
+                return false
+            end
+            if math.abs(candidate.z - pos.z) > C.maxStep then
+                if report then rig.navReason = "step too high" end
+                return false
+            end
+            if not respectsOwner(candidate) then
+                if report then rig.navReason = "player too close" end
+                return false
+            end
+            local clear, tr = hullClear(pos, candidate, collisionFilter)
+            if report and not clear then rig.navReason = hullReason(tr) end
+            return clear
         end
         local goalDirection = dir
         local goalChanged = rig.navGoal and rig.navGoal:dot(goalDirection) < 0.97
         if not rig.nextNavProbe or now >= rig.nextNavProbe or goalChanged then
+            rig.navReason = nil
             if rig.avoidUntil and now < rig.avoidUntil and clearDirection(rig.avoidDir) then
                 dir = rig.avoidDir
-            elseif not clearDirection(dir) then
+            elseif not clearDirection(dir, true) then
                 local heading = dir:getAngle().y
                 local found = false
-                for _, angle in ipairs({45, -45, 90, -90}) do
+                for _, angle in ipairs({45, -45, 90, -90, 135, -135, 180}) do
                     local alternative = Angle(0, heading + angle, 0):getForward()
                     if clearDirection(alternative) then
                         dir, found = alternative, true
@@ -1015,9 +1065,18 @@ local function update()
             (desiredSpeed < rig.speed and C.deceleration or C.acceleration)*dt)
         local length = math.min(rig.speed*dt, remaining)
         local nextXY = pos + dir*length
-        local candidate = not dir:isZero() and standingAt(nextXY.x, nextXY.y, pos.z, groundFilter) or nil
-        if not dir:isZero() and candidate and math.abs(candidate.z - pos.z) <= C.maxStep
-            and respectsOwner(candidate) and hullClear(pos, candidate, collisionFilter) then
+        local candidate, reason
+        if not dir:isZero() then candidate, reason = standingAt(nextXY.x, nextXY.y, pos.z, groundFilter) end
+        local clear = false
+        if candidate and math.abs(candidate.z - pos.z) <= C.maxStep and respectsOwner(candidate) then
+            local tr
+            clear, tr = hullClear(pos, candidate, collisionFilter)
+            if not clear then rig.navReason = hullReason(tr) end
+        elseif not dir:isZero() then
+            rig.navReason = reason or (not candidate and "no ground at step"
+                or math.abs(candidate.z - pos.z) > C.maxStep and "step too high" or "player too close")
+        end
+        if clear then
             travel = candidate - pos
             pos, moving = candidate, horiz(travel):getLength() > 0.01
         else
@@ -1051,7 +1110,7 @@ local function update()
     local aimDelta = horiz(aim - pos)
     if requested and aimDelta:getLength() > 2 then faceYaw = aimDelta:getAngle().y
     elseif rig.nearOwner then faceYaw = eyeYaw
-    elseif not realDelta:isZero() then faceYaw = realDelta:getAngle().y
+    elseif realDelta:getLength() > math.max(0.02, dt*5) then faceYaw = realDelta:getAngle().y
     else faceYaw = eyeYaw end
     if faceYaw then yaw = math.approachAngle(yaw, faceYaw - C.forwardYawOffset, C.turnSpeed*dt) end
     if moving or (faceYaw and math.abs(math.angleDifference(yaw, b:getAngles().y)) > 0.01) then
@@ -1076,16 +1135,18 @@ local function update()
     setNormal("Active", 1)
     setNormal("Grounded", grounded and 1 or 0)
     setNormal("Moving", moving and 1 or 0)
-    if (distance > C.teleportDistance or rig.recoverRequested) and not teleported then
-        setStatus("Searching for a safe recovery location")
+    if distance > C.teleportDistance and not teleported then
+        setStatus("Owner far; searching for a safe teleport")
+    elseif rig.recoverRequested and not teleported then
+        setStatus("Recovery: " .. (rig.navReason or "no ground or motion"))
     elseif not rig.placed then
         setStatus("Cannot place Base above ground; check obstacles")
     elseif not grounded then
         setStatus("No suitable ground below Base")
     elseif rig.stillWoken and needsMotion and not moving then
-        setStatus("No motion; attempting recovery")
+        setStatus("No motion: " .. (rig.navReason or "unknown") .. "; attempting recovery")
     elseif rig.following and not moving then
-        setStatus("Path to flank is blocked")
+        setStatus("Path blocked: " .. (rig.navReason or "unknown"))
     else
         setStatus("Running")
     end

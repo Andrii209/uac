@@ -384,7 +384,26 @@ end
 
 local function hullClear(start, finish, filter)
     local tr = trace.hull(start, finish, rig.hullMin, rig.hullMax, filter)
-    return not tr.Hit and not tr.StartSolid, tr
+    if not tr.Hit and not tr.StartSolid then return true, tr end
+    -- Allow a moving Base to escape a processor it already overlaps. Do not
+    -- ignore it for destination-only checks or for sweeps from elsewhere.
+    local base = rig.parts.Base
+    if not tr.StartSolid or not valid(base) or (start - base:getPos()):getLength() > 0.1
+        or (finish - start):getLength() < 0.01 then return false, tr end
+    local copy = nil
+    for _ = 1, 8 do
+        local e = tr.Entity
+        if not tr.StartSolid or not valid(e) or e:getClass() ~= "starfall_processor" then return false, tr end
+        if not copy then
+            copy = {}
+            for _, excluded in ipairs(filter) do if valid(excluded) then copy[#copy + 1] = excluded end end
+        end
+        for _, excluded in ipairs(copy) do if excluded == e then return false, tr end end
+        copy[#copy + 1] = e
+        tr = trace.hull(start, finish, rig.hullMin, rig.hullMax, copy)
+        if not tr.Hit and not tr.StartSolid then return true, tr end
+    end
+    return false, tr
 end
 
 local function hullReason(tr)

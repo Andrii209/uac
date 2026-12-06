@@ -11,7 +11,8 @@ Enable is optional; Disable=1 stops. EditMode=1 pauses control and fire; set 0 t
 Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
 Approve client input and render.renderscene for X and the actual camera view.
 Without camera permission, aim falls back to the server player eye view.
-Sight and individual foot probes ignore entities, including props; base ground traces do not.
+Sight and individual foot probes ignore entities, including props. Base ground traces
+ignore processor chips and Wire Explosives but still detect other props and terrain.
 Weapons can still hit props; safety is approximate.
 Optional ENTITY parts attach to invisible Bone* outputs; gun and arm parts face +X.
 HideBones is retained for Wire compatibility; bones are always invisible.
@@ -119,7 +120,7 @@ local function norm(v)
 end
 local lastStatus = nil
 local function setStatus(s)
-    s = "Nav3: " .. s
+    s = "Nav4: " .. s
     if s ~= lastStatus then
         lastStatus = s
         wire.ports.Status = s
@@ -381,7 +382,7 @@ local function floorAt(point, filter)
     if not tr.Hit then return nil, "no ground at probe" end
     if tr.HitNormal.z < C.maxSlope then return nil, "slope too steep" end
     if valid(tr.Entity) and tr.Entity:isPlayer() then return nil, "player under ground probe" end
-    return tr.HitPos.z
+    return tr.HitPos.z, nil, traceEntity(tr)
 end
 
 local function hullClear(start, finish, filter)
@@ -389,17 +390,26 @@ local function hullClear(start, finish, filter)
     return not tr.Hit and not tr.StartSolid, tr
 end
 
--- Processors can be embedded in a mech without being parented or welded to
--- Base. Ignore processor chips for movement and nearby initial placement only;
--- teleport destinations stay strict. Other entities, including players, remain solid.
-local function movementHullClear(start, finish, filter)
+-- Some processors or hitboxes can overlap the mech without being in its
+-- constraint/parent tree. Preserve the existing exclusions and ignore them
+-- for ground probes only; unrelated props remain valid ground.
+local function traceFilterWithout(filter, ignoreExplosives)
     local excluded = {}
     for _, e in ipairs(filter) do if valid(e) then excluded[e] = true end end
-    local function movementFilter(e)
+    return function(e)
         if not valid(e) then return true end
-        return not excluded[e] and e:getClass() ~= "starfall_processor"
+        if excluded[e] then return false end
+        local class = e:getClass()
+        if class == "starfall_processor" then return false end
+        if ignoreExplosives and (class == "gmod_wire_explosive" or class == "gmod_wire_simple_explosive") then return false end
+        return true
     end
-    return hullClear(start, finish, movementFilter)
+end
+
+-- Only movement and nearby initial placement ignore chips. Teleport destination
+-- hull checks stay strict; other entities, including players, remain solid.
+local function movementHullClear(start, finish, filter)
+    return hullClear(start, finish, traceFilterWithout(filter, false))
 end
 
 local function hullReason(tr)
@@ -839,6 +849,9 @@ local function update()
     end
     prune(groundFilter)
     prune(collisionFilter)
+    -- Probe through processor and explosive hitboxes to the surface below.
+    -- Keep this separate from the collision filter and strict teleport checks.
+    groundFilter = traceFilterWithout(groundFilter, true)
     updateStage = "navigation"
     local pos, yaw = b:getPos(), b:getAngles().y
     local playerPos = ply:getPos()
@@ -903,8 +916,10 @@ local function update()
     end
 
     if not rig.placed then
-        local stand = standingAt(pos.x, pos.y, pos.z, groundFilter)
+        local stand, reason = standingAt(pos.x, pos.y, pos.z, groundFilter)
+        rig.placeReason = reason
         local clear = stand and hullClear(stand, stand, collisionFilter) and hullClear(pos, stand, collisionFilter)
+        if stand and not clear then rig.placeReason = "placement hull blocked" end
         -- A reload may start already standing inside another processor. Permit
         -- only a small local placement in that case; never relax teleport checks.
         if stand and not clear and (stand - pos):getLength() <= C.maxStep then
@@ -921,11 +936,14 @@ local function update()
     rig.previousPos = pos
     if resetFeet or not rig.groundSamplePos or now >= (rig.nextGroundSample or 0)
         or (pos - rig.groundSamplePos):getLength() > 1 then
-        rig.groundSample, rig.groundSamplePos = floorAt(pos, groundFilter), pos
+        rig.groundSample, rig.groundReason, rig.groundEntity = floorAt(pos, groundFilter)
+        rig.groundSamplePos = pos
         rig.nextGroundSample = now + 0.1
     end
     local groundZ = rig.groundSample
-    local grounded = rig.placed and groundZ ~= nil and math.abs(pos.z - (groundZ + C.standHeight - C.offset.z)) < C.maxStep + 2
+    local heightError = groundZ and pos.z - (groundZ + C.standHeight - C.offset.z) or nil
+    local grounded = rig.placed and heightError ~= nil and math.abs(heightError) < C.maxStep + 2
+    local groundDiagnostic = rig.groundReason or (heightError and string.format("height delta %.1f, ground %s", heightError, rig.groundEntity or "unknown")) or "no sample"
     if not grounded then
         rig.unplacedSince = rig.unplacedSince or now
         if now - rig.unplacedSince >= C.recoveryDelay then rig.recoverRequested = true end
@@ -1158,12 +1176,12 @@ local function update()
     setNormal("Moving", moving and 1 or 0)
     if distance > C.teleportDistance and not teleported then
         setStatus("Owner far; searching for a safe teleport")
-    elseif rig.recoverRequested and not teleported then
-        setStatus("Recovery: " .. (rig.navReason or "no ground or motion"))
     elseif not rig.placed then
-        setStatus("Cannot place Base above ground; check obstacles")
+        setStatus("Cannot place Base: " .. (rig.placeReason or "unknown") .. "; " .. groundDiagnostic)
     elseif not grounded then
-        setStatus("No suitable ground below Base")
+        setStatus("Ground: " .. groundDiagnostic .. (rig.recoverRequested and "; recovering" or ""))
+    elseif rig.recoverRequested and not teleported then
+        setStatus("Recovery: " .. (rig.navReason or "no motion"))
     elseif rig.stillWoken and needsMotion and not moving then
         setStatus("No motion: " .. (rig.navReason or "unknown") .. "; attempting recovery")
     elseif rig.following and not moving then

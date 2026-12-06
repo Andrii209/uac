@@ -6,6 +6,9 @@
 --[[
 Save a dupe first. https://thegrb93.github.io/StarfallEx/
 Wire a physics prop to Base via Create Entity; it must not be parented or welded to world.
+Optionally wire IgnoreEntity (ENTITY) to the mech's hitbox using Create Entity.
+It is ignored by ground and movement checks but not by strict teleport landing checks.
+Never connect the world, a player, or an NPC to IgnoreEntity.
 The chip may be parented to a Wire Explosive attached to Base; its hitbox is ignored by navigation.
 Enable is optional; Disable=1 stops. EditMode=1 pauses control and fire; set 0 to resume.
 Hold X or use FireCommand; connect Fire/FireLeft/FireRight to weapons.
@@ -73,8 +76,8 @@ if CLIENT then
 end
 
 wire.adjustInputs(
-    {"Enable", "Disable", "FireCommand", "HideBones", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso", "EditMode", "LUpperArm", "RUpperArm", "LForearm", "RForearm"},
-    {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
+    {"Enable", "Disable", "FireCommand", "HideBones", "Base", "Pelvis", "LHip", "RHip", "LThigh", "RThigh", "LFoot", "RFoot", "GunLeft", "GunRight", "Torso", "EditMode", "LUpperArm", "RUpperArm", "LForearm", "RForearm", "IgnoreEntity"},
+    {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "ENTITY"}
 )
 wire.adjustOutputs(
     {"Active", "Grounded", "Moving", "Fire", "FireLeft", "FireRight", "Aimed", "Teleported", "AimPos", "TargetPos", "Status",
@@ -120,7 +123,7 @@ local function norm(v)
 end
 local lastStatus = nil
 local function setStatus(s)
-    s = "Nav4: " .. s
+    s = "Nav5: " .. s
     if s ~= lastStatus then
         lastStatus = s
         wire.ports.Status = s
@@ -309,7 +312,7 @@ local function scanWelds(base)
 end
 
 -- Trace filters must contain only valid entities.
-local function buildFilter(includeOwner)
+local function buildFilter(includeOwner, includeSelection)
     local list, seen = {}, {}
     local function add(e, depth)
         if not valid(e) or (not includeOwner and e:isPlayer()) then return end
@@ -330,6 +333,9 @@ local function buildFilter(includeOwner)
         if valid(e) and e:getClass() ~= "worldspawn" and e ~= owner() then add(e, 2) end
     end
     if includeOwner then add(owner(), 0) end
+    -- Ignore exactly the connected entity, without adopting its children or
+    -- changing its parent. Teleport landing filters omit this extra exclusion.
+    if includeSelection then add(rig.ignoreEntity, 0) end
     return list
 end
 
@@ -828,6 +834,17 @@ local function update()
     if not valid(chipParent) then chipParent = nil end
     local carrierParent = chipParent and chipParent:getParent() or nil
     if not valid(carrierParent) then carrierParent = nil end
+    local ignored = wire.ports.IgnoreEntity
+    if not valid(ignored) or ignored:isPlayer() or ignored:isNPC() or ignored:getClass() == "worldspawn" then
+        ignored = nil
+    end
+    if ignored ~= rig.ignoreEntity then
+        rig.ignoreEntity = ignored
+        rig.filterUntil, rig.nextNavProbe, rig.groundSamplePos = nil, nil, nil
+        rig.avoidDir, rig.avoidUntil, rig.navReason = nil, nil, nil
+        rig.recoverRequested, rig.recoverSince, rig.lastProgress = false, nil, now
+        rig.stillAnchor, rig.stillSince, rig.stillWoken = nil, nil, false
+    end
     if chipParent ~= rig.filterChipParent or carrierParent ~= rig.filterCarrierParent then
         rig.filterChipParent, rig.filterCarrierParent = chipParent, carrierParent
         rig.filterUntil, rig.nextWeldScan, rig.nextNavProbe = nil, nil, nil
@@ -838,10 +855,12 @@ local function update()
         rig.nextWeldScan = now + 1
     end
     if not rig.filterUntil or now >= rig.filterUntil then
-        rig.groundFilter, rig.collisionFilter = buildFilter(true), buildFilter(false)
+        rig.groundFilter = buildFilter(true, true)
+        rig.collisionFilter = buildFilter(false, true)
+        rig.landingFilter = buildFilter(false, false)
         rig.filterUntil = now + C.filterInterval
     end
-    local groundFilter, collisionFilter = rig.groundFilter, rig.collisionFilter
+    local groundFilter, collisionFilter, landingFilter = rig.groundFilter, rig.collisionFilter, rig.landingFilter
     local function prune(filter)
         for i = #filter, 1, -1 do
             if not valid(filter[i]) then table.remove(filter, i) end
@@ -849,6 +868,7 @@ local function update()
     end
     prune(groundFilter)
     prune(collisionFilter)
+    prune(landingFilter)
     -- Probe through processor and explosive hitboxes to the surface below.
     -- Keep this separate from the collision filter and strict teleport checks.
     groundFilter = traceFilterWithout(groundFilter, true)
@@ -895,7 +915,7 @@ local function update()
     if rig.recoverRequested then rig.recoverSince = rig.recoverSince or now
     else rig.recoverSince = nil end
     if tooFar or rig.recoverRequested then
-        local dest = teleportCandidate(ply, pos, not tooFar, groundFilter, collisionFilter, now)
+        local dest = teleportCandidate(ply, pos, not tooFar, groundFilter, landingFilter, now)
         if dest then
             pos = dest
             yaw = eyeYaw - C.forwardYawOffset

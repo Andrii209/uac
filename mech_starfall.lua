@@ -17,7 +17,8 @@ Optional ENTITY parts attach to invisible Bone* outputs; gun and arm parts face 
 HideBones is retained for Wire compatibility; bones are always invisible.
 Shoulders stay attached to the torso; arm bones pitch only, while guns track the target.
 Original parents are restored on shutdown, but bone/attachment bindings are not.
-The frozen Base moves kinematically; local avoidance can fail.
+The frozen Base moves kinematically; it does not fall. Local avoidance can fail.
+Movement sweeps and nearby initial placement ignore Starfall processors; teleport landings and other entities remain collision-checked.
 Requires 20 holograms and permissions: wire.setInputs, wire.setOutputs, wire.getInputs,
 hologram.create, hologram.setRenderProperty, entities.setRenderProperty, entities.setParent,
 entities.enableMotion, entities.setPos, entities.setAngles, entities.setVelocity. Errors are on Status.
@@ -118,6 +119,7 @@ local function norm(v)
 end
 local lastStatus = nil
 local function setStatus(s)
+    s = "Nav3: " .. s
     if s ~= lastStatus then
         lastStatus = s
         wire.ports.Status = s
@@ -384,26 +386,20 @@ end
 
 local function hullClear(start, finish, filter)
     local tr = trace.hull(start, finish, rig.hullMin, rig.hullMax, filter)
-    if not tr.Hit and not tr.StartSolid then return true, tr end
-    -- Allow a moving Base to escape a processor it already overlaps. Do not
-    -- ignore it for destination-only checks or for sweeps from elsewhere.
-    local base = rig.parts.Base
-    if not tr.StartSolid or not valid(base) or (start - base:getPos()):getLength() > 0.1
-        or (finish - start):getLength() < 0.01 then return false, tr end
-    local copy = nil
-    for _ = 1, 8 do
-        local e = tr.Entity
-        if not tr.StartSolid or not valid(e) or e:getClass() ~= "starfall_processor" then return false, tr end
-        if not copy then
-            copy = {}
-            for _, excluded in ipairs(filter) do if valid(excluded) then copy[#copy + 1] = excluded end end
-        end
-        for _, excluded in ipairs(copy) do if excluded == e then return false, tr end end
-        copy[#copy + 1] = e
-        tr = trace.hull(start, finish, rig.hullMin, rig.hullMax, copy)
-        if not tr.Hit and not tr.StartSolid then return true, tr end
+    return not tr.Hit and not tr.StartSolid, tr
+end
+
+-- Processors can be embedded in a mech without being parented or welded to
+-- Base. Ignore processor chips for movement and nearby initial placement only;
+-- teleport destinations stay strict. Other entities, including players, remain solid.
+local function movementHullClear(start, finish, filter)
+    local excluded = {}
+    for _, e in ipairs(filter) do if valid(e) then excluded[e] = true end end
+    local function movementFilter(e)
+        if not valid(e) then return true end
+        return not excluded[e] and e:getClass() ~= "starfall_processor"
     end
-    return false, tr
+    return hullClear(start, finish, movementFilter)
 end
 
 local function hullReason(tr)
@@ -505,7 +501,7 @@ local function startSideSwitch(now, pos, playerPos, forward, right, groundFilter
         if aStand and zStand and hullClear(aStand, aStand, collisionFilter)
             and hullClear(zStand, zStand, collisionFilter)
             and hullClear(aStand, zStand, collisionFilter) then
-            if hullClear(pos, aStand, collisionFilter) then fallback = sign break end
+            if movementHullClear(pos, aStand, collisionFilter) then fallback = sign break end
             if not fallback then fallback = sign end
         end
     end
@@ -908,7 +904,13 @@ local function update()
 
     if not rig.placed then
         local stand = standingAt(pos.x, pos.y, pos.z, groundFilter)
-        if stand and hullClear(stand, stand, collisionFilter) and hullClear(pos, stand, collisionFilter) then
+        local clear = stand and hullClear(stand, stand, collisionFilter) and hullClear(pos, stand, collisionFilter)
+        -- A reload may start already standing inside another processor. Permit
+        -- only a small local placement in that case; never relax teleport checks.
+        if stand and not clear and (stand - pos):getLength() <= C.maxStep then
+            clear = movementHullClear(stand, stand, collisionFilter) and movementHullClear(pos, stand, collisionFilter)
+        end
+        if clear then
             pos = stand
             moveBase(pos, yaw)
             rig.placed, resetFeet = true, true
@@ -992,7 +994,7 @@ local function update()
         local candidateDistance = candidate and horiz(candidate - playerPos):getLength() or 0
         if candidate and math.abs(candidate.z - pos.z) <= C.maxStep
             and candidateDistance >= math.min(distance, C.keepAway) - 0.01
-            and hullClear(pos, candidate, collisionFilter) then
+            and movementHullClear(pos, candidate, collisionFilter) then
             rig.recoverRequested, rig.recoverSince = false, nil
             rig.lastProgress, rig.progressGoal, rig.netProgress = now, nil, 0
             rig.stillAnchor, rig.stillSince, rig.stillWoken = pos, now, false
@@ -1041,7 +1043,7 @@ local function update()
                 if report then rig.navReason = "player too close" end
                 return false
             end
-            local clear, tr = hullClear(pos, candidate, collisionFilter)
+            local clear, tr = movementHullClear(pos, candidate, collisionFilter)
             if report and not clear then rig.navReason = hullReason(tr) end
             return clear
         end
@@ -1089,7 +1091,7 @@ local function update()
         local clear = false
         if candidate and math.abs(candidate.z - pos.z) <= C.maxStep and respectsOwner(candidate) then
             local tr
-            clear, tr = hullClear(pos, candidate, collisionFilter)
+            clear, tr = movementHullClear(pos, candidate, collisionFilter)
             if not clear then rig.navReason = hullReason(tr) end
         elseif not dir:isZero() then
             rig.navReason = reason or (not candidate and "no ground at step"
